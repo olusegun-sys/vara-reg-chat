@@ -17,9 +17,11 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b").strip()
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
-# Reduced from 1500 to 700 to stay under Groq's 8,000 TPM free-tier limit
-# after the CBN Rule Book added 1,766 large chunks. See TOP_K_RESULTS comment below.
-LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "700"))
+# CHANGED 2026-11-28: reduced from 700 to 500 to fit two requests in Groq's
+# 8,000 TPM window. The 2-minute slowness was Groq hitting TPM and falling
+# through to Gemini. 500 tokens is enough for most compliance answers.
+# Do NOT raise without checking Groq's TPM budget.
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "500"))
 
 # --- LLM Provider Settings (Backup 1: OpenRouter) ---
 BACKUP_LLM_API_KEY = os.getenv("BACKUP_LLM_API_KEY", "").strip()
@@ -52,12 +54,13 @@ FAISS_METADATA_PATH = os.getenv("FAISS_METADATA_PATH", str(BASE_DIR / "faiss_ind
 # --- Chunking & Retrieval ---
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "800"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "150"))
-# Reduced from 5 to 4 to stay under Groq's 8,000 TPM free-tier limit.
-# 4 chunks × ~800 tokens = ~3,200 tokens of context. Combined with the 1,500-token
-# SYSTEM_PROMPT and a short history, that's ~5,000 input tokens — comfortably under
-# the 8,000 TPM cap. Do NOT raise this back to 5 without also reducing LLM_MAX_TOKENS,
-# or Groq will return 413 (Payload Too Large) on every request and fall through to Gemini.
-TOP_K_RESULTS = 4
+# CHANGED 2026-11-28: reduced from 4 to 3 to fit two requests in Groq's
+# 8,000 TPM window. 3 chunks × ~800 tokens = ~2,400 tokens of context.
+# Combined with the ~1,500-token SYSTEM_PROMPT and a short history, that's
+# ~4,000 input tokens. Two requests fit in the 8,000 TPM cap.
+# Do NOT raise without checking Groq's TPM budget. The 2-minute slowness
+# (2026-11-28) was Groq hitting TPM and falling through to Gemini.
+TOP_K_RESULTS = 3
 
 # --- Web Fallback Configuration ---
 WEB_SEARCH_DEPTH = "advanced"
