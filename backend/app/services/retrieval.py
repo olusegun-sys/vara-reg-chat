@@ -57,16 +57,6 @@ def is_low_confidence(chunks: List[Dict[str, Any]]) -> bool:
     return _best_distance(chunks) > LOW_CONFIDENCE_DISTANCE
 
 
-# CHANGED 2026-11-25: content-containment check now accepts both the raw
-# question (what the user actually asked) and the rewritten query (what was
-# used to retrieve). The article branch runs on the RAW question, because
-# "Article 13" in the user's question is the signal we care about. The
-# rewriter appends article numbers from the hint map (Article 25, Article 26,
-# Article 6), which are NOT in the user's question and should not trigger
-# the article branch. The keyword branch runs on BOTH queries, because the
-# chunks were retrieved with the rewritten query and may contain its keywords
-# (which are legitimate signals of grounding) even if the raw question's
-# keywords don't match.
 def _contains_query_subject(
     chunks: List[Dict[str, Any]],
     raw_question: str,
@@ -89,13 +79,6 @@ def _contains_query_subject(
         "obligation", "obligations", "eu", "ai", "eua", "ais",
     }
 
-    # --- Article branch: run on the RAW question only ---------------------
-    # If the user asked about "Article 13", check the section field and
-    # heading for Article 13. If the user asked about "Article 99" and no
-    # chunk is about Article 99, we don't return False yet — the keyword
-    # branch may still match on other terms. (But for a pure "Article N"
-    # question with no other keywords, it'll fall through and return False,
-    # which is the correct "ungrounded" result for Article 99.)
     article_match = re.search(r'\bArticle\s+(\d+[a-zA-Z]?)\b', raw_question, re.IGNORECASE)
     if article_match:
         target_num = article_match.group(1)
@@ -110,15 +93,7 @@ def _contains_query_subject(
             head = (c.get("text") or "")[:100].lower().lstrip()
             if head.startswith(target_phrase_prefix):
                 return True
-        # Article wasn't found by section/heading. Fall through to keyword
-        # check. For "Article 99", the keyword branch will also fail (no
-        # chunk contains "99" as a distinctive 4+ digit number, and the
-        # other keywords are stopwords). For "Article 13", the chunk may
-        # contain "instructions" or "transparency" — those keywords will
-        # match, and the chunk is a valid grounding source even if the
-        # article heading was split mid-chunk.
 
-    # --- Numeric branch: 4+ digit numbers, run on both queries ------------
     for q in (raw_question, rewritten_query):
         if not q:
             continue
@@ -128,7 +103,6 @@ def _contains_query_subject(
                     if num in (c.get("text") or "").lower():
                         return True
 
-    # --- Keyword branch: run on BOTH queries ------------------------------
     for q in (raw_question, rewritten_query):
         if not q:
             continue
@@ -153,11 +127,14 @@ def _contains_query_subject(
     return False
 
 
-# CHANGED 2026-11-25: accepts rewritten_query so it can pass it through to
-# _contains_query_subject. The raw question is the user's actual ask; the
-# rewritten query is what was used for retrieval. Both are relevant to
-# grounding: the raw question tells us what the user asked, the rewritten
-# query tells us what the retrieval was optimized for.
+# CHANGED 2026-11-30: removed the `overlap_found` check. The content check
+# (`_contains_query_subject`) already verifies that the chunks contain a
+# distinctive token from the question. The `overlap_found` check was a
+# second, stricter check that only looked at the raw question's exact words.
+# It caused false `partial` labels for questions where the chunk is topically
+# correct but phrased differently (e.g., "AML obligations" vs "AML-CFT Laws").
+# Removing it makes `strong` fire when the content check passes and the
+# distance is good, which is the right signal.
 def _classify_grounding(
     chunks: List[Dict[str, Any]],
     raw_question: str,
@@ -171,26 +148,13 @@ def _classify_grounding(
 
     best = _best_distance(chunks)
 
-    # Lexical overlap check uses the raw question's words (what the user
-    # asked), not the rewritten query's, so "strong" reflects the user's
-    # actual vocabulary.
-    question_words = {w for w in re.findall(r'\w+', raw_question.lower()) if len(w) > 3}
-    overlap_found = False
-    if question_words:
-        for c in chunks:
-            chunk_words = set(re.findall(r'\w+', (c.get("text") or "").lower()))
-            if question_words & chunk_words:
-                overlap_found = True
-                break
-
-    if best <= LOW_CONFIDENCE_DISTANCE and overlap_found:
+    if best <= LOW_CONFIDENCE_DISTANCE:
         return "strong"
     if best > LOW_CONFIDENCE_DISTANCE:
         return "weak"
     return "partial"
 
 
-# CHANGED 2026-11-25: accepts rewritten_query, passes it through.
 def _attach_grounding(
     chunks: List[Dict[str, Any]],
     raw_question: str,
@@ -356,11 +320,6 @@ def _reciprocal_rank_fusion(list1: List[Dict[str, Any]], list2: List[Dict[str, A
     return [chunk_map[idx] for idx in sorted_indices]
 
 
-# CHANGED 2026-11-25: added `raw_question` parameter. The live pipeline
-# calls this with the REWRITTEN query as `question` and the RAW user
-# question as `raw_question`. Backward compatible: if raw_question is None,
-# it defaults to `question` (the old behavior, where the retrieval query
-# and the grounding question were the same string).
 def retrieve_chunks(
     question: str,
     jurisdiction: str,
@@ -372,8 +331,6 @@ def retrieve_chunks(
     if index.ntotal == 0:
         return []
 
-    # If raw_question isn't provided, use `question` for both. This keeps
-    # the old behavior for callers that haven't been updated yet.
     if raw_question is None:
         raw_question = question
 
@@ -400,8 +357,6 @@ def retrieve_chunks(
     chunks = chunks[:top_k]
 
     chunks = _attach_source_urls(chunks, jurisdiction)
-    # Pass both: raw_question for the content check, question (rewritten)
-    # for the keyword fallback. Both are used inside _contains_query_subject.
     return _attach_grounding(chunks, raw_question, rewritten_query=question)
 
 
@@ -413,13 +368,6 @@ def get_chunk_count() -> int:
         return 0
 
 
-# Test harness. Runs with `python -m app.services.retrieval` from backend/.
-# Mirrors the LIVE pipeline: raw question -> rewrite_query() -> retrieve_chunks()
-# -> grounding label. The live pipeline passes BOTH the rewritten query (for
-# retrieval) and the raw question (for the content check), exactly as this
-# harness does.
-#
-# Cost: 5 Cohere calls + 5 Groq calls (the rewriter fires for all 5 questions).
 if __name__ == "__main__":
     from app.services.llm import rewrite_query
 
@@ -429,10 +377,11 @@ if __name__ == "__main__":
         ("B3 — High-risk dates", "When do the high-risk AI system obligations take effect?", "EU", "strong"),
         ("B2 — Article 13", "What does Article 13 of the EU AI Act require regarding instructions for use?", "EU", "strong"),
         ("Unanswerable — Article 99", "What does Article 99 of the EU AI Act require?", "EU", "ungrounded"),
+        ("VARA AML", "What are my AML obligations as a Custody provider?", "AE-Dubai", "strong"),
     ]
 
     print("=== Grounding test harness (full pipeline, mirrors live) ===")
-    print("(Cost: 5 Cohere calls + 5 Groq calls for the rewriter. ~1.5k Groq tokens.)")
+    print("(Cost: 6 Cohere calls + 6 Groq calls for the rewriter. ~1.8k Groq tokens.)")
     print()
 
     passed = 0
@@ -444,8 +393,6 @@ if __name__ == "__main__":
             print(f"  raw question: {question!r}")
             print(f"  rewritten:    {rewritten!r}")
 
-            # Mirror the live pipeline: pass the rewritten query for retrieval,
-            # and the raw question for the content check.
             chunks = retrieve_chunks(rewritten, jurisdiction, raw_question=question)
 
             actual = chunks[0].get("grounding") if chunks else "NO CHUNKS"
