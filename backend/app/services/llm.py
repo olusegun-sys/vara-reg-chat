@@ -40,7 +40,6 @@ GROUNDING: weak — Answer, but note that sources may not fully cover the questi
 GROUNDING: ungrounded — Refuse to answer from memory. Say exactly: "I couldn't find authoritative sources in the selected jurisdiction to answer this. Could you rephrase or specify which rulebook you'd like me to look at?"
 Be precise, be direct, be helpful, and be honest about limits."""
 
-# FIX (2026-11-30): Explicitly forbid stripping service types.
 REWRITER_PROMPT = """You rewrite user messages into keyword-rich search queries for a multi-jurisdiction regulatory database.
 CRITICAL — MULTI-CONCEPT QUESTIONS: Preserve ALL distinct regulatory concepts. Do NOT condense or drop concepts.
 CRITICAL — SERVICE TYPES: NEVER remove, generalize, or replace specific Virtual Asset activity names (e.g., Custody, Exchange, Broker-Dealer, Lending, Advisory). Keep them exactly as written. Even for cross-cutting topics like AML, the service type MUST be preserved.
@@ -73,8 +72,6 @@ def _postprocess_rewrite(rewritten: str, original_question: str) -> str:
                     fallback = parts[1].strip()
                 break
         text = fallback
-    
-    # FIX (2026-11-30): REMOVED the is_cross_cutting block that was actively deleting "custody", "exchange", etc.
     return text
 
 def _apply_query_hints(question: str, query: str) -> str:
@@ -160,6 +157,7 @@ def generate_answer(question: str, chunks: List[Dict[str, Any]], history: List[D
         messages.extend(history)
     messages.append({"role": "user", "content": _build_user_message(question, chunks, jurisdiction)})
     
+    # Tier 1: Groq
     try:
         client = _get_client()
         response = client.chat.completions.create(model=config.LLM_MODEL, temperature=config.LLM_TEMPERATURE, max_tokens=config.LLM_MAX_TOKENS, messages=messages)
@@ -167,8 +165,10 @@ def generate_answer(question: str, chunks: List[Dict[str, Any]], history: List[D
     except Exception as e:
         print(f"[llm] Tier 1 (Groq) failed: {e}")
     
+    # Tier 2: Gemini
     if config.GEMINI_API_KEY:
         try:
+            print("[llm] Trying Tier 2 (Gemini)...")
             client = _get_gemini_client()
             contents = [{"role": "model" if msg["role"] == "assistant" else "user", "parts": [{"text": msg["content"]}]} for msg in messages if msg["role"] != "system"]
             response = client.models.generate_content(model=config.GEMINI_MODEL, contents=contents, config=genai_types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=config.LLM_TEMPERATURE, max_output_tokens=config.LLM_MAX_TOKENS))
@@ -176,15 +176,40 @@ def generate_answer(question: str, chunks: List[Dict[str, Any]], history: List[D
         except Exception as e:
             print(f"[llm] Tier 2 (Gemini) failed: {e}")
             
+    # Tier 3: OpenRouter
     if config.BACKUP_LLM_API_KEY:
         try:
+            print("[llm] Trying Tier 3 (OpenRouter)...")
             client = _get_backup_client()
             response = client.chat.completions.create(model=config.BACKUP_LLM_MODEL, temperature=config.LLM_TEMPERATURE, max_tokens=config.LLM_MAX_TOKENS, messages=messages)
             return (response.choices[0].message.content or "").strip()
         except Exception as e:
             print(f"[llm] Tier 3 (OpenRouter) failed: {e}")
+    
+    # Tier 4: Cloudflare Workers AI (RESTORED 2026-12-01)
+    # Why this matters: without Tier 4, if Groq hits TPM, Gemini returns 503,
+    # and OpenRouter returns 404, the app raises RuntimeError and the frontend
+    # shows "failed to fetch". Tier 4 is the last-resort fallback. The live-site
+    # "sometimes doesn't answer" symptom was caused by Qwen's removal of this tier.
+    if config.CLOUDFLARE_ACCOUNT_ID and config.CLOUDFLARE_API_TOKEN:
+        try:
+            print("[llm] Trying Tier 4 (Cloudflare)...")
+            cf_client = OpenAI(
+                api_key=config.CLOUDFLARE_API_TOKEN,
+                base_url=f"https://api.cloudflare.com/client/v4/accounts/{config.CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+                timeout=15.0,
+            )
+            response = cf_client.chat.completions.create(
+                model=config.CLOUDFLARE_MODEL,
+                temperature=config.LLM_TEMPERATURE,
+                max_tokens=config.LLM_MAX_TOKENS,
+                messages=messages,
+            )
+            return (response.choices[0].message.content or "").strip()
+        except Exception as e:
+            print(f"[llm] Tier 4 (Cloudflare) failed: {e}")
             
-    raise RuntimeError("All AI providers are currently unavailable.")
+    raise RuntimeError("All AI providers are currently unavailable. Please wait 60 seconds and try again.")
 
 def stream_answer(question: str, chunks: List[Dict[str, Any]], history: List[Dict[str, str]] = None, jurisdiction: str = ""):
     if not chunks:
