@@ -64,7 +64,7 @@ Score the answer from 1 to 5:
 Output ONLY the number (1, 3, or 5)."""
     try:
         res = client.chat.completions.create(
-            model="llama-3.1-8b-instant",
+            model="openai/gpt-oss-120b",
             temperature=0.0,
             max_tokens=5,
             messages=[{"role": "user", "content": prompt}]

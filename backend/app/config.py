@@ -1,7 +1,6 @@
 """
 Central configuration for the Regulatory Knowledge Base Chat.
 """
-
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -17,6 +16,7 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b").strip()
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
+
 # CHANGED 2026-11-28: reduced from 700 to 500 to fit two requests in Groq's
 # 8,000 TPM window. The 2-minute slowness was Groq hitting TPM and falling
 # through to Gemini. 500 tokens is enough for most compliance answers.
@@ -54,12 +54,12 @@ FAISS_METADATA_PATH = os.getenv("FAISS_METADATA_PATH", str(BASE_DIR / "faiss_ind
 # --- Chunking & Retrieval ---
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "800"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "150"))
+
 # CHANGED 2026-11-28: reduced from 4 to 3 to fit two requests in Groq's
 # 8,000 TPM window. 3 chunks × ~800 tokens = ~2,400 tokens of context.
 # Combined with the ~1,500-token SYSTEM_PROMPT and a short history, that's
 # ~4,000 input tokens. Two requests fit in the 8,000 TPM cap.
-# Do NOT raise without checking Groq's TPM budget. The 2-minute slowness
-# (2026-11-28) was Groq hitting TPM and falling through to Gemini.
+# Do NOT raise without checking Groq's TPM budget.
 TOP_K_RESULTS = 3
 
 # --- Web Fallback Configuration ---
@@ -67,12 +67,10 @@ WEB_SEARCH_DEPTH = "advanced"
 WEB_SEARCH_MAX_RESULTS = 3
 LOW_CONFIDENCE_DISTANCE = 1.15
 OUT_OF_SCOPE_JURISDICTION_TOKENS = ["fca", "sec", "mas", "finma", "cbn", "singapore", "nigeria"]
-
 TRUSTED_DOMAINS = [
     "eur-lex.europa.eu", "fca.org.uk", "sec.gov", "gov.uk", "mas.gov.sg",
     "finma.ch", "cbn.gov.ng", "vara.ae", "reuters.com", "ft.com", "bloomberg.com"
 ]
-
 REFUSAL_PATTERNS = [
     "I couldn't find authoritative sources",
     "I don't have that information",
@@ -85,10 +83,6 @@ REFUSAL_PATTERNS = [
 # Each entry: a trigger phrase that, when present in the user's question,
 # appends specific keywords to the search query. Use these when a question
 # has failed to retrieve the right chunks because the phrasing didn't match.
-#
-# Add new entries as users reveal phrasings we haven't anticipated. The
-# 2026-11-09 additions were driven by hard-test failures on Article 13,
-# the Omnibus deadline date, and role classification.
 QUERY_HINT_MAP = {
     # --- EU: High-risk AI system dates (Omnibus 2026/1744) ---
     "deadline": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027"],
@@ -97,50 +91,50 @@ QUERY_HINT_MAP = {
     "obligations take effect": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027", "2 August 2028"],
     "high-risk system obligations": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027", "2 August 2028"],
     "1 january 2026": ["Regulation (EU) 2026/1744", "2 December 2027"],
-
+    
     # --- EU: Transparency / Article 50 ---
     "article 50": ["Article 50", "transparency obligations", "synthetic content"],
     "transparency": ["Article 50", "transparency obligations", "synthetic content"],
-
-    # --- EU: Article 13 (instructions for use) — added 2026-11-09 ---
+    
+    # --- EU: Article 13 (instructions for use) ---
     "article 13": ["Article 13", "instructions for use", "high-risk AI systems", "Regulation (EU) 2024/1689"],
     "instructions for use": ["Article 13", "instructions for use", "high-risk AI systems", "Regulation (EU) 2024/1689"],
-
-    # --- EU: Provider vs Deployer role classification — added 2026-11-09 ---
-    # When the question is about what role a company has, force retrieval of the
-    # chunks that define Provider, Deployer, and Distributor, plus the rules on
-    # when a Deployer becomes a Provider (Article 25).
+    
+    # --- EU: Provider vs Deployer role classification ---
     "provider or a deployer": ["Provider", "Deployer", "Distributor", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
     "provider or deployer": ["Provider", "Deployer", "Distributor", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
     "am i a provider": ["Provider", "Deployer", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
     "are we a provider": ["Provider", "Deployer", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
-
+    
     # --- EU: High-risk classification ---
     "high-risk classification": ["Article 6", "Annex III", "Regulation (EU) 2024/1689"],
     "classification rules": ["Article 6", "Annex III", "Regulation (EU) 2024/1689"],
-
+    
     # --- VARA: Cabinet Decision disambiguation ---
     "cabinet decision no. 111": ["Cabinet Decision No. 111/2022"],
     "cabinet decision 111": ["Cabinet Decision No. 111/2022"],
+    
+    # FIX (2026-11-30): VARA Service-specific retrieval safety net.
+    # Ensures service types are never dropped from the search query, even if the rewriter strips them.
+    # AML/governance obligations differ drastically by service type (e.g., Custody vs. Exchange).
+    "custody": ["Custody Services", "Custody"],
+    "exchange": ["Exchange Services", "Exchange"],
+    "broker-dealer": ["Broker-Dealer Services", "Broker-Dealer"],
+    "broker dealer": ["Broker-Dealer Services", "Broker-Dealer"],
+    "lending": ["Lending and Borrowing Services", "Lending"],
+    "advisory": ["Advisory Services", "Advisory"],
 }
 
 # --- Jurisdiction Registry ---
-# Each entry describes one regulatory corpus: who the regulator is, the display name,
-# and the list of documents to ingest. Adding a new jurisdiction is purely additive —
-# add a new key here, drop the PDFs into backend/data/, and run ingestion.ingest_document()
-# once per document. retrieval.py filters FAISS/BM25 hits by the "jurisdiction" field
-# stored in metadata, so no code change is needed to serve a new jurisdiction.
 JURISDICTIONS = {
     "AE-Dubai": {
         "regulator": "VARA",
         "name": "Dubai Virtual Assets Regulatory Authority",
         "documents": [
-            # Compulsory Rulebooks (4)
             {"file": "vara_compliance_risk_rulebook.txt", "title": "Compliance and Risk Management Rulebook", "effective_date": "2025-05-19", "source_url": "https://rulebooks.vara.ae/index.php/rulebook/compliance-and-risk-management-rulebook", "document_type": "rulebook"},
             {"file": "vara_company_rulebook.txt", "title": "Company Rulebook", "effective_date": "2025-05-19", "source_url": "https://rulebooks.vara.ae/sites/default/files/en_net_file_store/VARA_EN_36_VER20250519.pdf", "document_type": "rulebook"},
             {"file": "vara_technology_rulebook.txt", "title": "Technology and Information Rulebook", "effective_date": "2025-05-19", "source_url": "https://rulebooks.vara.ae/index.php/rulebook/technology-and-information-rulebook", "document_type": "rulebook"},
             {"file": "vara_market_conduct_rulebook.txt", "title": "Market Conduct Rulebook", "effective_date": "2025-05-19", "source_url": "https://rulebooks.vara.ae/index.php/rulebook/market-conduct-rulebook", "document_type": "rulebook"},
-            # VA Activity Rulebooks (9)
             {"file": "VARA_EN_258_VER20260331.pdf", "title": "Exchange Services Rulebook", "effective_date": "2026-03-31", "source_url": "https://rulebooks.vara.ae/index.php/rulebook/exchange-services-rulebook", "document_type": "rulebook"},
             {"file": "VARA_EN_279_VER20250519.pdf", "title": "Lending and Borrowing Services Rulebook", "effective_date": "2025-05-19", "source_url": "https://rulebooks.vara.ae/index.php/rulebook/lending-and-borrowing-services-rulebook", "document_type": "rulebook"},
             {"file": "VARA_EN_215_VER20250519.pdf", "title": "Advisory Services Rulebook", "effective_date": "2025-05-19", "source_url": "https://rulebooks.vara.ae/sites/default/files/en_net_file_store/VARA_EN_215_VER20250519.pdf", "document_type": "rulebook"},
@@ -148,10 +142,8 @@ JURISDICTIONS = {
             {"file": "VARA_EN_243_VER20250519.pdf", "title": "Custody Services Rulebook", "effective_date": "2025-05-19", "source_url": "https://rulebooks.vara.ae/sites/default/files/en_net_file_store/VARA_EN_243_VER20250519.pdf", "document_type": "rulebook"},
             {"file": "VARA_EN_317_VER20250519.pdf", "title": "VA Management and Investment Services Rulebook", "effective_date": "2025-05-19", "source_url": "https://rulebooks.vara.ae/sites/default/files/en_net_file_store/VARA_EN_317_VER20250519.pdf", "document_type": "rulebook"},
             {"file": "VARA_EN_347_VER20250519.pdf", "title": "VA Transfer and Settlement Services Rulebook", "effective_date": "2025-05-19", "source_url": "https://rulebooks.vara.ae/sites/default/files/en_net_file_store/VARA_EN_347_VER20250519.pdf", "document_type": "rulebook"},
-            # Guidance (2)
             {"file": "VARA_EN_388_VER1.pdf", "title": "Guidance on Marketing of Virtual Assets", "effective_date": "2024-08-31", "source_url": "https://rulebooks.vara.ae/sites/default/files/en_net_file_store/VARA_EN_388_VER1.pdf", "document_type": "guidance"},
             {"file": "VARA_EN_516_VER1.pdf", "title": "Guidance on Virtual Asset Issuance", "effective_date": "2026-04-09", "source_url": "https://rulebooks.vara.ae/index.php/rulebook/virtual-asset-issuance-rulebook", "document_type": "guidance"},
-            # Framework Documents (4)
             {"file": "VARA_EN_18_VER992_2.pdf", "title": "Virtual Assets and Related Activities Regulations 2023", "effective_date": "2023-02-07", "source_url": "https://rulebooks.vara.ae/sites/default/files/en_net_file_store/VARA_EN_18_VER992_2.pdf", "document_type": "regulation"},
             {"file": "VARA_EN_338_VER1.pdf", "title": "Law No. (4) of 2022 Regulating Virtual Assets in the Emirate of Dubai", "effective_date": "2022-03-11", "source_url": "https://rulebooks.vara.ae/sites/default/files/en_net_file_store/VARA_EN_338_VER1.pdf", "document_type": "law"},
             {"file": "VARA_EN_339_VER1.pdf", "title": "Cabinet Decision No. 111/2022 on the Regulation of Virtual Assets and Their Service Providers", "effective_date": "2022-12-12", "source_url": "https://rulebooks.vara.ae/sites/default/files/en_net_file_store/VARA_EN_339_VER1.pdf", "document_type": "cabinet_decision"},
@@ -178,7 +170,6 @@ JURISDICTIONS = {
         ],
     },
 }
-
 
 def validate_config() -> None:
     if not LLM_API_KEY:
