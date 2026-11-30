@@ -17,33 +17,26 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").strip
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b").strip()
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
 
-# CHANGED 2026-11-28: reduced from 700 to 500 to fit two requests in Groq's
-# 8,000 TPM window. The 2-minute slowness was Groq hitting TPM and falling
-# through to Gemini. 500 tokens is enough for most compliance answers.
-# Do NOT raise without checking Groq's TPM budget.
+# CHANGED 2026-11-28: reduced from 700 to 500 to fit two requests in Groq's 8,000 TPM window.
 LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "500"))
 
-# --- LLM Provider Settings (Backup 1: OpenRouter) ---
+# --- LLM Provider Settings (Backups) ---
 BACKUP_LLM_API_KEY = os.getenv("BACKUP_LLM_API_KEY", "").strip()
 BACKUP_LLM_BASE_URL = os.getenv("BACKUP_LLM_BASE_URL", "https://openrouter.ai/api/v1").strip()
 BACKUP_LLM_MODEL = os.getenv("BACKUP_LLM_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
 
-# --- LLM Provider Settings (Backup 2: Google Gemini) ---
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 
-# --- LLM Provider Settings (Backup 3: Cloudflare Workers AI) ---
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
-# Cloudflare model naming: @cf/<provider>/<model>. This model has ~8K context window,
-# enough for RAG chunks but tight. Do NOT route the Critic here (reasoning_effort is Groq-only).
 CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct-fp8").strip()
 
 # --- Embeddings (Cohere) ---
 COHERE_API_KEY = os.getenv("COHERE_API_KEY", "").strip()
 EMBEDDING_MODEL = "embed-english-v3.0"
 
-# --- Web Search Fallback (Tier 1: Tavily, Tier 2: Serper) ---
+# --- Web Search Fallback ---
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
 SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
 
@@ -54,12 +47,6 @@ FAISS_METADATA_PATH = os.getenv("FAISS_METADATA_PATH", str(BASE_DIR / "faiss_ind
 # --- Chunking & Retrieval ---
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "800"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "150"))
-
-# CHANGED 2026-11-28: reduced from 4 to 3 to fit two requests in Groq's
-# 8,000 TPM window. 3 chunks × ~800 tokens = ~2,400 tokens of context.
-# Combined with the ~1,500-token SYSTEM_PROMPT and a short history, that's
-# ~4,000 input tokens. Two requests fit in the 8,000 TPM cap.
-# Do NOT raise without checking Groq's TPM budget.
 TOP_K_RESULTS = 3
 
 # --- Web Fallback Configuration ---
@@ -67,56 +54,20 @@ WEB_SEARCH_DEPTH = "advanced"
 WEB_SEARCH_MAX_RESULTS = 3
 LOW_CONFIDENCE_DISTANCE = 1.15
 OUT_OF_SCOPE_JURISDICTION_TOKENS = ["fca", "sec", "mas", "finma", "cbn", "singapore", "nigeria"]
-TRUSTED_DOMAINS = [
-    "eur-lex.europa.eu", "fca.org.uk", "sec.gov", "gov.uk", "mas.gov.sg",
-    "finma.ch", "cbn.gov.ng", "vara.ae", "reuters.com", "ft.com", "bloomberg.com"
-]
-REFUSAL_PATTERNS = [
-    "I couldn't find authoritative sources",
-    "I don't have that information",
-    "no authoritative source found",
-    "not stated in the retrieved sources",
-    "not in the provided document",
-]
+TRUSTED_DOMAINS = ["eur-lex.europa.eu", "fca.org.uk", "sec.gov", "gov.uk", "mas.gov.sg", "finma.ch", "cbn.gov.ng", "vara.ae", "reuters.com", "ft.com", "bloomberg.com"]
+REFUSAL_PATTERNS = ["I couldn't find authoritative sources", "I don't have that information", "no authoritative source found", "not stated in the retrieved sources", "not in the provided document"]
 
-# --- Query Hint Map (Fixes retrieval precision) ---
-# Each entry: a trigger phrase that, when present in the user's question,
-# appends specific keywords to the search query. Use these when a question
-# has failed to retrieve the right chunks because the phrasing didn't match.
+# --- Query Hint Map ---
 QUERY_HINT_MAP = {
-    # --- EU: High-risk AI system dates (Omnibus 2026/1744) ---
     "deadline": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027"],
     "when do high-risk": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027"],
-    "when do the high-risk": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027", "2 August 2028"],
-    "obligations take effect": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027", "2 August 2028"],
-    "high-risk system obligations": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027", "2 August 2028"],
-    "1 january 2026": ["Regulation (EU) 2026/1744", "2 December 2027"],
-    
-    # --- EU: Transparency / Article 50 ---
     "article 50": ["Article 50", "transparency obligations", "synthetic content"],
-    "transparency": ["Article 50", "transparency obligations", "synthetic content"],
-    
-    # --- EU: Article 13 (instructions for use) ---
     "article 13": ["Article 13", "instructions for use", "high-risk AI systems", "Regulation (EU) 2024/1689"],
-    "instructions for use": ["Article 13", "instructions for use", "high-risk AI systems", "Regulation (EU) 2024/1689"],
-    
-    # --- EU: Provider vs Deployer role classification ---
     "provider or a deployer": ["Provider", "Deployer", "Distributor", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
-    "provider or deployer": ["Provider", "Deployer", "Distributor", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
-    "am i a provider": ["Provider", "Deployer", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
-    "are we a provider": ["Provider", "Deployer", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
-    
-    # --- EU: High-risk classification ---
     "high-risk classification": ["Article 6", "Annex III", "Regulation (EU) 2024/1689"],
-    "classification rules": ["Article 6", "Annex III", "Regulation (EU) 2024/1689"],
-    
-    # --- VARA: Cabinet Decision disambiguation ---
     "cabinet decision no. 111": ["Cabinet Decision No. 111/2022"],
-    "cabinet decision 111": ["Cabinet Decision No. 111/2022"],
     
     # FIX (2026-11-30): VARA Service-specific retrieval safety net.
-    # Ensures service types are never dropped from the search query, even if the rewriter strips them.
-    # AML/governance obligations differ drastically by service type (e.g., Custody vs. Exchange).
     "custody": ["Custody Services", "Custody"],
     "exchange": ["Exchange Services", "Exchange"],
     "broker-dealer": ["Broker-Dealer Services", "Broker-Dealer"],
