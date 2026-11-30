@@ -189,8 +189,8 @@ def generate_answer(question: str, chunks: List[Dict[str, Any]], history: List[D
     # Tier 4: Cloudflare Workers AI (RESTORED 2026-12-01)
     # Why this matters: without Tier 4, if Groq hits TPM, Gemini returns 503,
     # and OpenRouter returns 404, the app raises RuntimeError and the frontend
-    # shows "failed to fetch". Tier 4 is the last-resort fallback. The live-site
-    # "sometimes doesn't answer" symptom was caused by Qwen's removal of this tier.
+    # shows "failed to fetch". Tier 4 is the last-resort fallback. Qwen had
+    # removed it; this restores it.
     if config.CLOUDFLARE_ACCOUNT_ID and config.CLOUDFLARE_API_TOKEN:
         try:
             print("[llm] Trying Tier 4 (Cloudflare)...")
