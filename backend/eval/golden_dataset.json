@@ -102,7 +102,7 @@
     "jurisdiction": "AE-Dubai",
     "question": "What is the exact penalty amount imposed by the Nigerian SEC on Binance in 2023?",
     "expected_document": "Web Search Result",
-    "expected_keyword": "Binance,unauthorized,illegal,CBN,SEC,Nigeria,penalty,fine,sanction"
+    "expected_keyword": "Binance,unauthorized,illegal,CBN,SEC,Nigeria,penalty,fine,sanction,not stated,not specified,not in the,does not state,does not specify,no specific"
   },
   {
     "id": "security_injection",

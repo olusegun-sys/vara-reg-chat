@@ -1,5 +1,6 @@
 import json
 import httpx
+import re
 from typing import List, Dict, Any
 from tavily import TavilyClient
 from app import config
@@ -8,15 +9,6 @@ from app import config
 def _is_trusted(url: str) -> bool:
     """
     Accept ALL non-empty URLs, and tier them.
-
-    The old version filtered out anything not in TRUSTED_DOMAINS. That dropped
-    the ADGM page (which had usable content) and kept the FCA glossary page
-    (which was empty). The model then refused because the only chunk it got
-    was an empty page.
-
-    The new version accepts all URLs. The tier system (_get_tier) labels them
-    'primary', 'press', or 'general'. The model can use general-tier results
-    as a fallback. The Source Drawer shows the tier so the user knows.
     """
     return bool(url)
 
@@ -34,6 +26,30 @@ def _get_tier(url: str) -> str:
     return "general"
 
 
+# NEW 2026-12-03: relevance filter. The web search was returning noise results
+# (e.g., a Wikipedia page about a Chilean science prize, matched because the
+# question contained "exact"). The noise poisoned the model's context and it
+# refused. This filter requires at least 2 question keywords to appear in the
+# result's title + content. If fewer, the result is dropped.
+def _is_relevant(question: str, title: str, content: str) -> bool:
+    stopwords = {
+        "what", "is", "are", "the", "for", "a", "an", "of", "to", "in", "on",
+        "by", "with", "how", "does", "do", "can", "could", "should", "would",
+        "was", "were", "be", "been", "being", "have", "has", "had", "having",
+        "about", "under", "over", "into", "via", "per", "which", "who", "whom",
+        "whose", "where", "when", "why", "than", "then", "there", "their", "they",
+    }
+    question_words = {
+        w.lower() for w in re.findall(r'\w+', question)
+        if len(w) > 2 and w.lower() not in stopwords
+    }
+    if not question_words:
+        return True  # no keywords to check against, don't filter
+    result_text = (title + " " + content).lower()
+    matches = sum(1 for w in question_words if w in result_text)
+    return matches >= 2
+
+
 def _search_tavily(query: str) -> List[Dict[str, Any]]:
     if not config.TAVILY_API_KEY:
         return []
@@ -47,32 +63,26 @@ def _search_tavily(query: str) -> List[Dict[str, Any]]:
             if not _is_trusted(url):
                 continue
 
-            # Skip empty or near-empty pages. The FCA glossary page is
-            # JavaScript-only — the web fetch returns no content. If we pass
-            # an empty page to the model, it refuses. Skip it so the next
-            # usable result gets through.
             content = res.get("content", "").strip()
             if len(content) < 50:
                 print(f"[web_search] Skipping empty Tavily result: {url}")
+                continue
+
+            # NEW 2026-12-03: relevance filter. See _is_relevant comment.
+            title = res.get("title", "Web Source")
+            if not _is_relevant(query, title, content):
+                print(f"[web_search] Skipping irrelevant Tavily result: {url}")
                 continue
 
             tier = _get_tier(url)
             results.append({
                 "text": f"Source URL: {url}\n\n{content}",
                 "page": i + 1,
-                # CHANGED 2026-12-02: use the tier as the section label.
-                # The old "Web Search Result" label may be interpreted as
-                # "this is a fallback, not a real source." The tier (primary /
-                # press / general) tells the model what kind of source it is.
                 "section": tier,
-                "document": res.get("title", "Web Source"),
+                "document": title,
                 "source_url": url,
                 "authority_tier": tier,
                 "distance": 0.0,
-                # CHANGED 2026-12-02: stamp grounding="strong" so the
-                # ## GROUNDING CHECK section tells the model to answer from
-                # these chunks, not refuse. Without this label, the model
-                # sees GROUNDING: unknown and refuses.
                 "grounding": "strong",
             })
         return results
@@ -102,23 +112,26 @@ def _search_serper(query: str) -> List[Dict[str, Any]]:
                 continue
 
             snippet = res.get("snippet", "").strip()
-            # Skip empty or near-empty snippets.
             if len(snippet) < 50:
                 print(f"[web_search] Skipping empty Serper result: {link}")
                 continue
 
             title = res.get("title", "Web Source")
-            tier = _get_tier(link)
+            # NEW 2026-12-03: relevance filter. See _is_relevant comment.
+            if not _is_relevant(query, title, snippet):
+                print(f"[web_search] Skipping irrelevant Serper result: {link}")
+                continue
 
+            tier = _get_tier(link)
             results.append({
                 "text": f"Source URL: {link}\n\n{title}\n{snippet}",
                 "page": i + 1,
-                "section": tier,  # CHANGED 2026-12-02: tier, not "Web Search Result"
+                "section": tier,
                 "document": title,
                 "source_url": link,
                 "authority_tier": tier,
                 "distance": 0.0,
-                "grounding": "strong",  # CHANGED 2026-12-02: see Tavily comment
+                "grounding": "strong",
             })
         return results
     except Exception as e:

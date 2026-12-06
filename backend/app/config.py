@@ -66,6 +66,8 @@ QUERY_HINT_MAP = {
     "provider or a deployer": ["Provider", "Deployer", "Distributor", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
     "high-risk classification": ["Article 6", "Annex III", "Regulation (EU) 2024/1689"],
     "cabinet decision no. 111": ["Cabinet Decision No. 111/2022"],
+    "company rulebook": ["Company Rulebook", "governance", "board"],
+    "compliance rulebook": ["Compliance and Risk Management Rulebook", "compliance", "risk"],
     
     # FIX (2026-11-30): VARA Service-specific retrieval safety net.
     "custody": ["Custody Services", "Custody"],

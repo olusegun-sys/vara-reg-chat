@@ -20,6 +20,7 @@ _METADATA = None
 _BM25 = None
 _TOKENIZED_CORPUS = None
 
+
 def _load_index_and_metadata() -> tuple:
     global _INDEX, _METADATA, _BM25, _TOKENIZED_CORPUS
     if _INDEX is not None and _METADATA is not None:
@@ -44,8 +45,18 @@ def _load_index_and_metadata() -> tuple:
     return _INDEX, _METADATA
 
 
+# All known document titles, used by _fetch_named_rulebook_chunks.
+# Built from config.JURISDICTIONS at import time.
+_ALL_DOCUMENT_TITLES = [
+    doc["title"]
+    for jurisdiction in config.JURISDICTIONS.values()
+    for doc in jurisdiction.get("documents", [])
+]
+
+
 # --- Confidence threshold ---------------------------------------------------
 LOW_CONFIDENCE_DISTANCE = 1.15
+
 
 def _best_distance(chunks: List[Dict[str, Any]]) -> float:
     if not chunks:
@@ -127,14 +138,6 @@ def _contains_query_subject(
     return False
 
 
-# CHANGED 2026-11-30: removed the `overlap_found` check. The content check
-# (`_contains_query_subject`) already verifies that the chunks contain a
-# distinctive token from the question. The `overlap_found` check was a
-# second, stricter check that only looked at the raw question's exact words.
-# It caused false `partial` labels for questions where the chunk is topically
-# correct but phrased differently (e.g., "AML obligations" vs "AML-CFT Laws").
-# Removing it makes `strong` fire when the content check passes and the
-# distance is good, which is the right signal.
 def _classify_grounding(
     chunks: List[Dict[str, Any]],
     raw_question: str,
@@ -320,6 +323,77 @@ def _reciprocal_rank_fusion(list1: List[Dict[str, Any]], list2: List[Dict[str, A
     return [chunk_map[idx] for idx in sorted_indices]
 
 
+# CHANGED 2026-12-05: fetch chunks EVENLY from each named rulebook.
+# The old version took the first top_k*2 chunks that matched ANY named
+# rulebook — which meant the first rulebook in the metadata order filled
+# the quota. This version fetches chunks_per_doc from each named rulebook,
+# so every named rulebook is represented in the final set.
+def _fetch_named_rulebook_chunks(
+    raw_question: str,
+    jurisdiction: str,
+    top_k: int,
+) -> List[Dict[str, Any]]:
+    if not raw_question:
+        return []
+
+    question_lower = raw_question.lower()
+
+    # === CHANGED 2026-12-06 ===
+    # BUG FIXED: "Compliance and Risk Management Rulebook" was never matched
+    # when the user said "the Compliance Rulebook" (or similar short forms),
+    # because the exact-substring check required the full canonical title.
+    # Result: only Company Rulebook chunks were injected, and the round-robin
+    # had nothing to interleave — DOCS came out as 3x Company, no Compliance.
+    #
+    # FIX: for each canonical title, ALSO test a "short name" — everything
+    # before the first " and " — joined with " Rulebook" if the short name
+    # doesn't already end in "rulebook". So:
+    #   "Compliance and Risk Management Rulebook" -> "compliance rulebook"
+    #   "Company Rulebook"                       -> "company rulebook"   (no " and ", unchanged)
+    #   "Custody Services Rulebook"              -> "custody services rulebook" (unchanged)
+    # Match if EITHER the short name OR the full title appears in the question.
+    # Confidence: HIGH.
+    named_docs = []
+    for doc_title in _ALL_DOCUMENT_TITLES:
+        title_lower = doc_title.lower()                              # full canonical title, lowercased for substring test
+        short_lower = title_lower.split(" and ")[0].strip()           # strip the "and ..." qualifier — e.g. "compliance and risk management rulebook" -> "compliance"
+        if short_lower and "rulebook" in title_lower:                # only apply short-form matching to titles that contain "rulebook" — laws and guidance stay exact-match
+            candidate = short_lower + " rulebook" if not short_lower.endswith("rulebook") else short_lower  # build "compliance rulebook" when "rulebook" was after the "and"
+            if candidate in question_lower or title_lower in question_lower:  # match EITHER the short form OR the full title
+                named_docs.append(doc_title)                          # record this canonical title as named
+        elif title_lower in question_lower:                          # non-rulebook titles (laws, guidance) — exact match only
+            named_docs.append(doc_title)                             # record this canonical title as named
+    # === END CHANGED ===
+
+    if not named_docs:
+        return []
+
+    _, metadata = _load_index_and_metadata()
+
+    chunks_per_doc = max(1, (top_k * 2) // len(named_docs))
+    chunks = []
+    for target_doc in named_docs:
+        doc_chunks = 0
+        for idx, meta in enumerate(metadata):
+            if meta.get("jurisdiction") != jurisdiction:
+                continue
+            if meta.get("document") != target_doc:
+                continue
+            chunks.append({
+                "id": int(idx),
+                "text": meta["text"],
+                "page": meta.get("page", 0),
+                "section": meta.get("section", "General"),
+                "document": meta.get("document", "Unknown"),
+                "distance": 0.0,
+            })
+            doc_chunks += 1
+            if doc_chunks >= chunks_per_doc:
+                break
+
+    return chunks
+
+
 def retrieve_chunks(
     question: str,
     jurisdiction: str,
@@ -354,6 +428,33 @@ def retrieve_chunks(
                 print(f"[retrieval] Broader search improved confidence (new dist: {_best_distance(broader_faiss):.2f}). Using broader results.")
                 chunks = _reciprocal_rank_fusion(broader_faiss, broader_bm25)
 
+    # CHANGED 2026-12-05: if the question names a specific rulebook, fetch its
+    # chunks directly and interleave them with the semantic results.
+    # Round-robin interleave (one chunk per named rulebook, repeating) ensures
+    # every named rulebook is represented in the final top-k. The old version
+    # prepended all of the first rulebook's chunks, which the trim then kept,
+    # crowding out the other named rulebook.
+    named_chunks = _fetch_named_rulebook_chunks(raw_question, jurisdiction, top_k)
+    if named_chunks:
+        # Group by document, then round-robin.
+        by_doc: Dict[str, List[Dict[str, Any]]] = {}
+        for c in named_chunks:
+            by_doc.setdefault(c.get("document", ""), []).append(c)
+
+        existing_ids = {c["id"] for c in chunks}
+        interleaved: List[Dict[str, Any]] = []
+        # Round-robin: one from each doc per loop, until every doc is empty.
+        while any(by_doc.values()):
+            for doc_title, doc_chunks in by_doc.items():
+                if doc_chunks:
+                    c = doc_chunks.pop(0)
+                    if c["id"] not in existing_ids:
+                        interleaved.append(c)
+                        existing_ids.add(c["id"])
+
+        chunks = interleaved + chunks
+        print(f"[retrieval] Named rulebook chunks injected: {len(interleaved)} (round-robin)")
+
     chunks = chunks[:top_k]
 
     chunks = _attach_source_urls(chunks, jurisdiction)
@@ -368,6 +469,7 @@ def get_chunk_count() -> int:
         return 0
 
 
+# Test harness. Runs with `python -m app.services.retrieval` from backend/.
 if __name__ == "__main__":
     from app.services.llm import rewrite_query
 
@@ -378,10 +480,11 @@ if __name__ == "__main__":
         ("B2 — Article 13", "What does Article 13 of the EU AI Act require regarding instructions for use?", "EU", "strong"),
         ("Unanswerable — Article 99", "What does Article 99 of the EU AI Act require?", "EU", "ungrounded"),
         ("VARA AML", "What are my AML obligations as a Custody provider?", "AE-Dubai", "strong"),
+        ("VARA analogy", "Can you explain the difference between the Company Rulebook and the Compliance Rulebook using an analogy?", "AE-Dubai", "strong"),
     ]
 
     print("=== Grounding test harness (full pipeline, mirrors live) ===")
-    print("(Cost: 6 Cohere calls + 6 Groq calls for the rewriter. ~1.8k Groq tokens.)")
+    print("(Cost: 7 Cohere calls + 7 Groq calls for the rewriter. ~2k Groq tokens.)")
     print()
 
     passed = 0
@@ -405,7 +508,7 @@ if __name__ == "__main__":
             print(f"  expected: {expected}, actual: {actual}, chunks: {len(chunks)}")
             if chunks:
                 print(f"  top: {chunks[0].get('document', '?')} p.{chunks[0].get('page', '?')} section={chunks[0].get('section', '?')!r}")
-                print(f"  top chunk text (first 200 chars): {chunks[0].get('text', '')[:200]!r}")
+                print(f"  docs: {[c.get('document', '?') for c in chunks]}")
             print()
         except Exception as e:
             failed += 1
