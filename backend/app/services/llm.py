@@ -8,6 +8,27 @@ from google import genai  # google.genai — the current SDK
 from google.genai import types as genai_types  # config types for the new SDK
 from app import config
 
+# === CHANGED 2026-12-06: dynamic max_tokens based on grounding ===
+# The model does not need the full 2,000-token budget on every request.
+# Refusals and hedged answers are short by design. Only strong-grounding
+# answers need the full budget (they are the ones that produced the
+# 4,528-char compliance answer that fixed the 2026-12-02 cut-off).
+# Conservative caps: strong is UNCHANGED at 2000, so the cut-off fix
+# is preserved exactly. Only the cases where the model is supposed to
+# be brief (ungrounded / weak) and near-default (partial) are reduced.
+_MAX_TOKENS_BY_GROUNDING = {
+    "ungrounded": 500,    # the model must refuse — refusals are short
+    "weak":       1500,   # the model hedges — moderate length
+    "partial":    1800,   # near-current — small saving, near-zero risk
+    "strong":     2000,   # UNCHANGED — this is the case that fixed the cut-off
+}
+
+def _select_max_tokens(grounding: str) -> int:
+    # Defensive default: if the label is missing or unknown, use the full budget.
+    # NEVER default down — a missing label must not accidentally shrink a strong answer.
+    return _MAX_TOKENS_BY_GROUNDING.get(grounding, config.LLM_MAX_TOKENS)
+# === END CHANGED ===
+
 SYSTEM_PROMPT = """You are a regulatory compliance research assistant. You are not a lawyer. You do not give legal advice. You answer using the retrieved document excerpts provided in each query.
 TONE & CONVERSATIONAL SYNTHESIS
 Write like an experienced compliance officer explaining to a colleague. You are having a conversation, not just spitting out search results.
@@ -256,6 +277,14 @@ def generate_answer(question: str, chunks: List[Dict[str, Any]], history: List[D
     if not chunks:
         return "I couldn't find authoritative sources..."
     
+    # === CHANGED 2026-12-06: pick the per-request token budget from the grounding label ===
+    # Computed once, reused by all four tiers below. Same source of truth as
+    # _build_user_message (chunks[0]["grounding"]), so the prompt and the token
+    # budget never disagree about how grounded the retrieval is.
+    grounding_label = chunks[0].get("grounding", "unknown") if chunks else "unknown"
+    request_max_tokens = _select_max_tokens(grounding_label)
+    # === END CHANGED ===
+    
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if history:
         messages.extend(history)
@@ -265,7 +294,7 @@ def generate_answer(question: str, chunks: List[Dict[str, Any]], history: List[D
     try:
         client = _get_client()
         response = client.chat.completions.create(
-            model=config.LLM_MODEL, temperature=config.LLM_TEMPERATURE, max_tokens=config.LLM_MAX_TOKENS, messages=messages
+            model=config.LLM_MODEL, temperature=config.LLM_TEMPERATURE, max_tokens=request_max_tokens, messages=messages
         )
         return (response.choices[0].message.content or "").strip()
     except Exception as e:
@@ -288,7 +317,7 @@ def generate_answer(question: str, chunks: List[Dict[str, Any]], history: List[D
                 config=genai_types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
                     temperature=config.LLM_TEMPERATURE,
-                    max_output_tokens=config.LLM_MAX_TOKENS,
+                    max_output_tokens=request_max_tokens,
                 ),
             )
             return response.text.strip()
@@ -301,7 +330,7 @@ def generate_answer(question: str, chunks: List[Dict[str, Any]], history: List[D
             print("[llm] Trying Tier 3 (OpenRouter)...")
             client = _get_backup_client()
             response = client.chat.completions.create(
-                model=config.BACKUP_LLM_MODEL, temperature=config.LLM_TEMPERATURE, max_tokens=config.LLM_MAX_TOKENS, messages=messages
+                model=config.BACKUP_LLM_MODEL, temperature=config.LLM_TEMPERATURE, max_tokens=request_max_tokens, messages=messages
             )
             return (response.choices[0].message.content or "").strip()
         except Exception as e:
@@ -319,7 +348,7 @@ def generate_answer(question: str, chunks: List[Dict[str, Any]], history: List[D
             response = cf_client.chat.completions.create(
                 model=config.CLOUDFLARE_MODEL,
                 temperature=config.LLM_TEMPERATURE,
-                max_tokens=config.LLM_MAX_TOKENS,
+                max_tokens=request_max_tokens,
                 messages=messages,
             )
             return (response.choices[0].message.content or "").strip()
