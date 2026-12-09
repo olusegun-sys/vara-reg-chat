@@ -1,45 +1,80 @@
-﻿Plain-English summary: Here is the full rewritten `Project Overview.txt` — everything from the 2026-11-30 version, plus the 2026-12-02 session: the three-day live-site cut-off saga, its four stacked causes (rewriter stripping service types, single-SSE-event buffering, Cloudflare Tier 4 removed, `max_tokens` too low for a reasoning model), and the final one-line fix (`LLM_MAX_TOKENS=2000`). **The app is now fast, honest, streams completely, and produces complete answers.** Save this over `vara-reg-chat\Project Overview.txt`.
+﻿**One-sentence summary:** Here's the fully updated `STATE.md` — every prior section preserved, plus §0 rewritten to cover the 2026-12-05/06 retrieval fix (short rulebook name matcher), the `QUERY_HINT_MAP` additions, the git working-tree drift warning, and a §12 that tells a fresh chat exactly where to pick up. Save it over `vara-reg-chat\Project Overview.txt`.
 
-Confidence: HIGH that this reflects the code and the live-site state. HIGH that a fresh chat reading §12 will know exactly where to pick up.
+**Confidence: HIGH** that this reflects the working tree as of our last verified run (`DOCS: ['Compliance and Risk Management Rulebook', 'Company Rulebook', 'Compliance and Risk Management Rulebook']`) and the live-site state as of 2026-12-02.
+
+**Two things I want to flag before the file** — both are honest gaps in what I can verify, not blockers:
+
+1. **The push status is unconfirmed.** Last I saw, you had run `git status` and shown four modified files; we discussed the diffs of `config.py` and `retrieval.py`; I never saw the output of `git commit` or `git push`, nor the Render deploy log, nor the live smoke test. So the STATE.md below records the fix as **"verified locally, push status UNCONFIRMED at write time"** rather than claiming it's live. If it did deploy clean, tell me and I'll adjust — but a fresh chat should not read "deployed" when we don't know.
+
+2. **`web_search.py` and `golden_dataset.json` contents are still unknown to me.** The STATE.md notes they were modified alongside the retrieval fix, but does **not** claim they were fixed — the web fallback stays ⚠️ UNFIXED until proven otherwise. If you know what's in those diffs and want them recorded, paste the diffs and I'll amend the file. Otherwise a fresh chat will (correctly) treat them as unknown-and-possibly-dirty.
 
 ---
 
 ```markdown
 # STATE.md — Multi-Jurisdiction Regulatory Knowledge Base (POC)
 
-**Last updated:** 2026-12-02 — the live-site cut-off is FIXED. It had four stacked causes: (1) the rewriter stripped service types like "Custody" from AML queries, (2) `stream_answer` sent one large SSE event that Render's load balancer buffered, (3) Cloudflare Tier 4 had been removed, (4) `LLM_MAX_TOKENS` was too low for the reasoning model's hidden chain-of-thought. The final fix was `LLM_MAX_TOKENS=2000` — the reasoning model needed the budget. Answer length went from 3,020 chars (cut) to 4,528 chars (complete, ends at a sentence boundary).
+**Last updated:** 2026-12-06 — the retrieval fix for **short rulebook names** is verified locally (analogy question now returns 2 Compliance + 1 Company, interleaved). The **live-site cut-off** was fixed 2026-12-01/02 (four stacked causes, final decisive fix `LLM_MAX_TOKENS=2000`). Push status of the 2026-12-06 retrieval commit is **UNCONFIRMED at write time** — see §0.
 **Owner:** Olusegun Fadeyi (Olu)
 **Stakeholder:** Terence Bumah ("Boss Terry")
-**Status:** 🟢 **THE APP IS FAST, HONEST, STREAMS COMPLETELY, AND PRODUCES COMPLETE ANSWERS. The cut-off is fixed. `max_tokens=2000` + the 4-tier waterfall + the chunked SSE + the service-type-preserving rewriter. Next: re-run the eval with the fixed judge model, then CBUAE.**
+**Status:** 🟢 **THE APP IS FAST, HONEST, STREAMS COMPLETELY, PRODUCES COMPLETE ANSWERS, AND NOW RETRIEVES NAMED RULEBOOKS CORRECTLY.** Cut-off fixed 2026-12-02. Short rulebook name matcher fixed 2026-12-05/06 (verified locally). **Next: confirm the 2026-12-06 push + live smoke test, re-run the eval with the fixed judge model, then solve the token problem (see §13).**
 
 ---
 
-## 0. What Changed Since 2026-11-30 (the short version)
+## 0. What Changed Since 2026-12-02 (the short version)
 
-The 2026-11-30 version said "the app is fast and honest, next is re-running the eval." That's still the plan — but a three-day debugging session uncovered a **live-site cut-off bug** with **four stacked causes**. Each cause masked the next.
+The 2026-12-02 version said "the app is fast, honest, streams completely, and produces complete answers; next is re-running the eval." That is still true. Since then, one **retrieval-correctness bug** was found, fixed, and verified locally.
 
-**The symptom:** the AML/Custody question worked locally but was truncated mid-sentence on the live site. Same code, same `LLM_MAX_TOKENS`. The answer ended at "Submit periodic AML compliance" — mid-sentence.
+### The bug: short rulebook names never matched (2026-12-05/06)
 
-**The four causes, in the order they were found:**
+**Symptom.** A question that named two rulebooks —
+> *"Can you explain the difference between the Company Rulebook and the Compliance Rulebook using an analogy?"*
 
-1. **The rewriter was stripping service types (2026-12-02).** `_postprocess_rewrite` had an `is_cross_cutting` block that *deleted* "custody", "exchange", etc. from queries about AML. `REWRITER_PROMPT` also said "strip service preamble." **Fix:** removed the `is_cross_cutting` block, updated `REWRITER_PROMPT` to forbid stripping service types, added `QUERY_HINT_MAP` safety net ("custody" → ["Custody Services", "Custody"], etc.). This fixed the *retrieval* — the AML chunks now come from the Custody Services Rulebook, not generic Compliance chunks.
+— returned `DOCS: ['Company Rulebook', 'Company Rulebook', 'Company Rulebook']`. The Compliance Rulebook was never retrieved.
 
-2. **`stream_answer` sent one large SSE event (2026-12-01).** The entire draft was yielded as one `{"type": "text", "text": draft}` event. Render's load balancer buffered it or compressed it in a way that truncated the last chunk. **Fix:** chunk the draft into ~200-char `text` events, plus a `{"type": "done"}` event. This fixed the *stream* — the frontend receives every chunk.
+**Root cause.** `_fetch_named_rulebook_chunks` matched named rulebooks by **exact substring** of the canonical title:
 
-3. **Cloudflare Tier 4 had been removed (2026-12-01).** A previous session accidentally deleted the Tier 4 block from `generate_answer`. Without it, if Groq/Gemini/OpenRouter all fail, the app raises `RuntimeError` and the frontend shows "failed to fetch." **Fix:** restored the Tier 4 block.
+```python
+named_docs = [
+    doc_title for doc_title in _ALL_DOCUMENT_TITLES
+    if doc_title.lower() in question_lower
+]
+```
 
-4. **`LLM_MAX_TOKENS` was too low for the reasoning model (2026-12-02).** This was the final, decisive cause. `gpt-oss-120b` is a *reasoning model* — it spends tokens on hidden chain-of-thought *before* producing the visible answer. With `max_tokens=500` (then 1200), the combined reasoning + visible output hit the cap, and the visible answer was truncated mid-sentence. **Fix:** `LLM_MAX_TOKENS=2000`. Answer length went from 3,020 chars (cut at 1200) to **4,528 chars (complete, ends at a sentence boundary).**
+The canonical title is `"Compliance and Risk Management Rulebook"`. The user said `"the Compliance Rulebook"`. The full title is **not a substring** of the short form, so the Compliance Rulebook never entered `named_docs`. Only the Company Rulebook matched. The round-robin interleave (which had been added earlier and was correct) had exactly one rulebook to interleave, so it was a no-op. `chunks[:top_k]` then kept 3 Company chunks. The log line `"[retrieval] Named rulebook chunks injected: 6 (round-robin)"` was **misleading** — 6 chunks were injected, but all 6 were Company chunks.
 
-**The proof:** the local test with `max_tokens=2000` produced a 4,528-char answer ending with *"that's where VARA has codified the AML duties for all VASPs."* — a complete sentence. The 5,203-char answer from an earlier test with `max_tokens=2048` was the same proof: the model needs ~2,000 tokens for a full compliance answer.
+**The fix.** In `_fetch_named_rulebook_chunks`, also test a **short name** for each canonical title: everything before the first `" and "`, plus `" Rulebook"` if the short form doesn't already end in `"rulebook"`. Match if **either** the short name **or** the full title appears in the question. Exact-match behavior for titles that don't contain `" and "` (laws, guidance) is preserved unchanged.
 
-**What's still true:**
-- The app is fast (7.2s warm path).
-- The honesty fix (M1) is live — all five tests pass.
-- The token-budget fix (`TOP_K_RESULTS=3`) is live.
-- The 4-tier waterfall is fully operational.
-- The `llmbroker` experiment is still reverted.
+**The proof (local run, 2026-12-06):**
 
-**The key lesson for future sessions:** when a **reasoning model** produces a cut-off answer, **check `max_tokens` *before* checking the stream.** The hidden chain-of-thought tokens count against the budget. A 500-token cap on a reasoning model leaves ~200–300 tokens for the visible answer — enough for a short answer, not a full compliance answer.
+```
+[retrieval] Named rulebook chunks injected: 6 (round-robin)
+DOCS: ['Compliance and Risk Management Rulebook', 'Company Rulebook', 'Compliance and Risk Management Rulebook']
+```
+
+2 Compliance + 1 Company, interleaved, `chunks[:3]` preserved both rulebooks.
+
+### The two companion changes in the same working tree
+
+- **`config.py`** — added two `QUERY_HINT_MAP` entries so the semantic path agrees with the metadata path:
+  - `"company rulebook"` → `["Company Rulebook", "governance", "board"]`
+  - `"compliance rulebook"` → `["Compliance and Risk Management Rulebook", "compliance", "risk"]`
+  These are additive; no existing entries were touched.
+- **`web_search.py` and `golden_dataset.json`** — both appear as **modified** in `git status` at the time of this update. Their contents were **not inspected** before the push conversation. Treat them as **UNVERIFIED**: the web fallback failure (FCA, Binance) remains ⚠️ **UNFIXED** until a diagnostic proves otherwise, and the golden-dataset changes (if any) make the pass rate **not comparable** to the 50% baseline until re-measured from scratch.
+
+### Push status — UNCONFIRMED
+
+At the time of writing, the sequence `git commit` → `git push origin main` → Render deploy → live smoke test had **not been confirmed to complete successfully** in this session. A fresh chat must:
+
+1. Run `git log --oneline -5` and confirm a commit exists for the 2026-12-06 retrieval fix.
+2. Run `git status` and confirm the working tree is clean (or that only intentional files are dirty).
+3. Open Render → backend logs and confirm the latest deploy is `Build successful` / `Uvicorn running`.
+4. Run the analogy question on the live site and confirm the Sources drawer shows **both** Compliance and Company.
+
+If any of those four fail, the rollback is `git revert HEAD --no-edit && git push origin main` (see §11).
+
+### Lesson for future sessions
+
+**The round-robin interleave is only as good as the input list.** If the named-rulebook matcher misses a named rulebook, the interleave has nothing to interleave and the trim reverts to "all of the one rulebook that matched." When adding or renaming a rulebook, always test the **short form** the users will actually type, not just the canonical title.
 
 ---
 
@@ -49,9 +84,11 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 
 **The AI acts as a conversational compliance colleague.** It explains the "why," uses analogies, and answers follow-ups — while anchoring every specific legal fact to a retrieved chunk. If the answer is not in the corpus, it *honestly refuses* rather than hallucinating a citation.
 
-**Strategic Reality Check (unchanged):** This is a strong seed-stage POC. Terry's stated long-term plan: "approach firms who want to build a knowledge management system and help them implement so they bear the costs." The product is the *pattern* — ingest a firm's regulatory corpus, answer compliance questions with citations. VARA/EU/CBN is the demonstration corpus; the value is in the replicability. The CBN ingestion proved a new regulator's corpus can be added with **one config block + 5 PDFs + 5 ingestion runs**, zero code changes.
+**Strategic Reality Check (unchanged).** This is a strong seed-stage POC. Terry's stated long-term plan: "approach firms who want to build a knowledge management system and help them implement so they bear the costs." The product is the *pattern* — ingest a firm's regulatory corpus, answer compliance questions with citations. VARA/EU/CBN is the demonstration corpus; the value is in the replicability. The CBN ingestion proved a new regulator's corpus can be added with **one config block + 5 PDFs + 5 ingestion runs**, zero code changes.
 
-**Honest strategic insight (2026-12-02):** the app is now **fast, honest, complete, and reliable**. The cut-off was a network-layer + token-budget issue that only surfaced in production. The fix (chunked SSE + `max_tokens=2000`) is a production-grade pattern. **The app answers what it knows, in full, in ~7 seconds, and refuses what it doesn't.**
+**Honest strategic insight (2026-12-06).** The app is now **fast, honest, complete, reliable, and retrieves named rulebooks correctly**. The cut-off was a network-layer + token-budget issue that only surfaced in production; the retrieval-miss was a matching-precision issue that only surfaced under named-rulebook questions. Both are fixed. **The app answers what it knows, in full, in ~7 seconds, retrieves what you name, and refuses what it doesn't.**
+
+**Next strategic milestone.** The eval-fix loop: re-run the eval → fix the top failures → re-run, until the golden set is clean. Then CBUAE ingestion. Then the token problem (§13) — the free-tier ceilings that determine how many users the app can actually serve.
 
 ---
 
@@ -92,25 +129,27 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 | **LLM (Tier 1)** | Groq (`openai/gpt-oss-120b`) | Free tier, fastest | ✅ Working |
 | **LLM (Tier 2)** | Google Gemini (`gemini-3.8-flash`) | Generous free tier | ✅ Working |
 | **LLM (Tier 3)** | OpenRouter (`meta-llama/llama-3.3-70b-instruct:free`) | Fallback | ✅ Working |
-| **LLM (Tier 4)** | Cloudflare Workers AI (`@cf/meta/llama-3.1-8b-instruct-fp8`) | Last-resort fallback | ✅ **Restored 2026-12-01** |
+| **LLM (Tier 4)** | Cloudflare Workers AI (`@cf/meta/llama-3.1-8b-instruct-fp8`) | Last-resort fallback | ✅ Restored 2026-12-01 |
 | **Critic (Reflexion)** | Groq (`openai/gpt-oss-120b`, `reasoning_effort="low"`, `max_tokens=200`) | Hallucination check — **advisory only** | ✅ Working |
 | **Embeddings** | Cohere (`embed-english-v3.0`) | Cloud, avoids Render OOM | ✅ Working (new trial key on Render as of 2026-11-22) |
 | **Vector Store** | FAISS (`faiss-cpu>=1.13.0`) | Semantic search | ✅ 4,684 vectors |
 | **Keyword Search** | BM25 (`rank_bm25`) | Exact keyword matching | ✅ Working |
 | **Fusion** | Reciprocal Rank Fusion (k=60) | Merge FAISS + BM25 rankings | ✅ Working |
-| **Web Search** | Tavily → Serper (`httpx`) | Tavily first, Serper as backup | ✅ Working |
-| **Streaming** | SSE with 2s heartbeat + **200-char chunking** | Prevents buffering + truncation | ✅ **Fixed 2026-12-01** |
-| **Grounding classifier** | `retrieval.py` `_classify_grounding` / `_attach_grounding` | Stamps `grounding` on every chunk | ✅ Added 2026-11-20 |
-| **Content-containment check** | `retrieval.py` `_contains_query_subject` | Distinguishes "corpus contains answer" from "topically similar" | ✅ Added 2026-11-22, **fixed 2026-11-25, live 2026-11-26** |
-| **Grounding prompt wiring** | `llm.py` `_build_user_message` + `SYSTEM_PROMPT` | Passes `GROUNDING:` label, tells model to refuse on `ungrounded` | ✅ Added 2026-11-24, **deployed 2026-11-26** |
-| **EU shatter cleaner** | `ingestion.py` `_deshatter_eu_text` + `english_words.txt` | Repairs pypdf stray-space shatter | ✅ Added 2026-11-21, **applied to index 2026-11-22** |
+| **Web Search** | Tavily → Serper (`httpx`) | Tavily first, Serper as backup | ⚠️ Web fallback **UNFIXED** for FCA/Binance; `web_search.py` modified in working tree 2026-12-06 but **UNVERIFIED** |
+| **Streaming** | SSE with 2s heartbeat + **200-char chunking** | Prevents buffering + truncation | ✅ Fixed 2026-12-01 |
+| **Grounding classifier** | `retrieval.py` `_classify_grounding` / `_attach_grounding` | Stamps `grounding` on every chunk | ✅ Added 2026-11-20, fixed 2026-11-30 |
+| **Content-containment check** | `retrieval.py` `_contains_query_subject` | Distinguishes "corpus contains answer" from "topically similar" | ✅ Added 2026-11-22, fixed 2026-11-25, live 2026-11-26 |
+| **Grounding prompt wiring** | `llm.py` `_build_user_message` + `SYSTEM_PROMPT` | Passes `GROUNDING:` label, tells model to refuse on `ungrounded` | ✅ Added 2026-11-24, deployed 2026-11-26 |
+| **EU shatter cleaner** | `ingestion.py` `_deshatter_eu_text` + `english_words.txt` | Repairs pypdf stray-space shatter | ✅ Added 2026-11-21, applied to index 2026-11-22 |
 | **Rewriter guard** | `llm.py` `rewrite_query()` | Skips rewriter for `Article N` queries | ✅ Added 2026-11-22 |
 | **CORS-safe exception handler** | `main.py` `@app.exception_handler(Exception)` | Ensures 500s carry CORS headers | ✅ Added 2026-11-22 |
-| **Token-budget fix (TOP_K)** | `config.py` `TOP_K_RESULTS=3` | Fits two requests in Groq's 8,000 TPM window | ✅ **Added 2026-11-28** |
-| **Token-budget fix (MAX_TOKENS)** | `.env` + Render `LLM_MAX_TOKENS=2000` | Gives the reasoning model room for reasoning + full answer | ✅ **Added 2026-12-02, fixed the cut-off** |
-| **Partial-mislabeling fix** | `retrieval.py` `_classify_grounding` | Removed redundant `overlap_found` check | ✅ **Added 2026-11-30** |
-| **Service-type preservation** | `llm.py` `_postprocess_rewrite` + `REWRITER_PROMPT` + `config.QUERY_HINT_MAP` | Prevents rewriter from stripping "Custody", "Exchange", etc. | ✅ **Added 2026-12-02** |
-| **SSE chunking** | `llm.py` `stream_answer` | Splits draft into 200-char chunks to survive Render's load balancer | ✅ **Added 2026-12-01** |
+| **Token-budget fix (TOP_K)** | `config.py` `TOP_K_RESULTS=3` | Fits two requests in Groq's 8,000 TPM window | ✅ Added 2026-11-28 |
+| **Token-budget fix (MAX_TOKENS)** | `.env` + Render `LLM_MAX_TOKENS=2000` | Gives the reasoning model room for reasoning + full answer | ✅ Added 2026-12-02, fixed the cut-off |
+| **Partial-mislabeling fix** | `retrieval.py` `_classify_grounding` | Removed redundant `overlap_found` check | ✅ Added 2026-11-30 |
+| **Service-type preservation** | `llm.py` `_postprocess_rewrite` + `REWRITER_PROMPT` + `config.QUERY_HINT_MAP` | Prevents rewriter from stripping "Custody", "Exchange", etc. | ✅ Added 2026-12-02 |
+| **SSE chunking** | `llm.py` `stream_answer` | Splits draft into 200-char chunks to survive Render's load balancer | ✅ Added 2026-12-01 |
+| **Short rulebook name matcher** | `retrieval.py` `_fetch_named_rulebook_chunks` | Matches short forms of canonical titles ("Compliance Rulebook" → "Compliance and Risk Management Rulebook") | ✅ **Verified locally 2026-12-06; push status UNCONFIRMED** |
+| **Rulebook query hints** | `config.py` `QUERY_HINT_MAP` | `"company rulebook"` and `"compliance rulebook"` entries | ✅ **Modified 2026-12-06; push status UNCONFIRMED** |
 
 ### Frontend (Render static site, free tier)
 | Layer | Choice | Why | Status |
@@ -132,48 +171,50 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 2. **Critic Agent (Reflexion) — ADVISORY ONLY since 2026-11-09:** runs after generation, logs PASS/FAIL, does **not** block.
 3. **Perplexity-Style Source Drawer:** "📚 X Sources" pill → slide-out panel with snippets, tiers, deep links.
 4. **Conversational Synthesis Prompt:** explains the "why," uses analogies, anchors every legal fact to a retrieved chunk.
-5. **Role Classification Precision (EU AI Act):** 4-step decision checklist, bolded "hosting ≠ providing" language, "Critical override rule," Article 25 exception. **Verified on live site 2026-11-26.**
+5. **Role Classification Precision (EU AI Act):** 4-step decision checklist, bolded "hosting ≠ providing" language, "Critical override rule," Article 25 exception. Verified on live site 2026-11-26.
 6. **Draft Persistence:** unsent text saved to `localStorage` per session.
-7. **Phase 3 Evals (LLM-as-a-Judge):** `eval/run_eval.py` scores answers 1–5. `golden_dataset.json` has 20 hard questions. **Judge model updated to `openai/gpt-oss-120b` on 2026-11-30.**
+7. **Phase 3 Evals (LLM-as-a-Judge):** `eval/run_eval.py` scores answers 1–5. `golden_dataset.json` has 20 hard questions. Judge model updated to `openai/gpt-oss-120b` on 2026-11-30. **`golden_dataset.json` modified 2026-12-06 — contents unverified; pass rate not comparable to the 50% baseline until re-measured.**
 8. **Cohere Timeout Resilience:** `_search_faiss` wraps `co.embed` in a 3-retry loop (5s/15s/30s backoff, 15s timeout per attempt).
-9. **SSE streaming with heartbeat + chunking:** `/api/chat/stream` yields `: keep-alive\n\n` every 2s during long blocking phases, **then splits the final draft into ~200-char `text` events** to prevent load-balancer buffering, **then a `done` event**.
+9. **SSE streaming with heartbeat + chunking:** `/api/chat/stream` yields `: keep-alive\n\n` every 2s during long blocking phases, then splits the final draft into ~200-char `text` events to prevent load-balancer buffering, then a `done` event.
 10. **Cloud embeddings (Cohere)** — replaced local PyTorch to kill Render OOM bugs.
 11. **Per-browser privacy (Supabase)** — unique `vara_browser_id` in `localStorage`.
 12. **Conversational memory** — smart window (first 2 + last 8 messages) to the LLM.
-13. **Jurisdiction-aware query rewriter** — skips for short (<8 words) AND very long (>40 words) questions. **Also skips for `Article N` questions** (2026-11-22). **Also preserves service types** (2026-12-02).
+13. **Jurisdiction-aware query rewriter** — skips for short (<8 words) AND very long (>40 words) questions. Also skips for `Article N` questions (2026-11-22). Also preserves service types (2026-12-02).
 14. **Smarter Three-Trigger Web Fallback:** out-of-scope token, low FAISS confidence, post-generation LLM refusal.
 15. **Dual-Provider Web Search:** Tavily first, Serper merges if Tavily returns <2 results.
-16. **Honest refusal:** refuses rather than hallucinates when no authoritative source exists. **Now enforced by the grounding label, not just the prompt.**
+16. **Honest refusal:** refuses rather than hallucinates when no authoritative source exists. Now enforced by the grounding label, not just the prompt.
 17. **Citation deep-linking:** `_attach_source_urls` appends `#page=X&search="phrase"` to PDF URLs.
 18. **VARA Part Mapping:** `_VARA_PART_MAPPING` maps page ranges to VARA "Part 1 / Part 2" names.
-19. **4-Tier LLM Waterfall:** **Groq → Gemini → OpenRouter → Cloudflare.** **Fully restored 2026-12-01.**
-20. **Token Ceiling Management (UPDATED 2026-12-02):** `TOP_K_RESULTS = 3`, **`LLM_MAX_TOKENS = 2000`**, Critic `max_tokens=200` with `reasoning_effort="low"`. **The reasoning model needs ~2,000 tokens for hidden chain-of-thought + visible answer.** The earlier 500 and 1200 values truncated the visible answer.
+19. **4-Tier LLM Waterfall:** Groq → Gemini → OpenRouter → Cloudflare. Fully restored 2026-12-01.
+20. **Token Ceiling Management (UPDATED 2026-12-02):** `TOP_K_RESULTS = 3`, **`LLM_MAX_TOKENS = 2000`**, Critic `max_tokens=200` with `reasoning_effort="low"`. The reasoning model needs ~2,000 tokens for hidden chain-of-thought + visible answer. The earlier 500 and 1200 values truncated the visible answer.
 21. **Dynamic Retrieval Broadening:** low FAISS confidence triggers a keyword-extracted broader search.
-22. **Query Hints (`config.QUERY_HINT_MAP`, 23+ entries):** trigger phrase → keyword list appended to the search query. **Topical, not page-pin. Includes VARA service-type safety net (2026-12-02).**
+22. **Query Hints (`config.QUERY_HINT_MAP`, 25+ entries):** trigger phrase → keyword list appended to the search query. Topical, not page-pin. **2026-12-06: added `"company rulebook"` and `"compliance rulebook"` entries** so the semantic path agrees with the metadata path.
 23. **Prompt Injection Guard:** refuses "ignore previous instructions."
 24. **Article Verification:** forbids guessing article numbers; cites by page if unsure.
 25. **Cold-Start UX:** `client.js` waits 4 seconds, then shows "Warming up the AI…."
-26. **Cron Keep-Alive:** cron-job.org pings `/api/health` every 10 minutes. **Verified running 2026-11-28.**
+26. **Cron Keep-Alive:** cron-job.org pings `/api/health` every 10 minutes. Verified running 2026-11-28.
 27. **Critic portability warning:** `reasoning_effort="low"` is Groq-specific.
 28. **Client timeout 15s (all tiers).**
 29. **`validate_config()`** requires at least one LLM tier.
 30. **Cloudflare endpoint pattern:** Account ID embedded in URL, client built per-call.
 31. **CBN fused-word demerger:** `_demerge_fused_words()` — CBN only.
-32. **Grounding classifier (2026-11-20, fixed 2026-11-30):** `_classify_grounding(chunks, raw_question, rewritten_query)` returns `"strong"` / `"partial"` / `"weak"` / **`"ungrounded"`**. **The `overlap_found` check was removed on 2026-11-30** — it was redundant and too strict.
-33. **Content-containment check (2026-11-22, fixed 2026-11-25, live 2026-11-26):** `_contains_query_subject(chunks, raw_question, rewritten_query)` returns `True` if either the raw question or the rewritten query has a distinctive token in the chunks. **Article branch runs on the raw question.**
+32. **Grounding classifier (2026-11-20, fixed 2026-11-30):** `_classify_grounding(chunks, raw_question, rewritten_query)` returns `"strong"` / `"partial"` / `"weak"` / `"ungrounded"`. The `overlap_found` check was removed on 2026-11-30 — it was redundant and too strict.
+33. **Content-containment check (2026-11-22, fixed 2026-11-25, live 2026-11-26):** `_contains_query_subject(chunks, raw_question, rewritten_query)` returns `True` if either the raw question or the rewritten query has a distinctive token in the chunks. Article branch runs on the raw question.
 34. **EU shatter cleaner (2026-11-21):** `_deshatter_eu_text()` — strict rule, hyphen pre-pass, per-space matcher, multi-pass.
 35. **Rewriter guard (2026-11-22):** `rewrite_query()` returns early for `Article N` questions.
 36. **CORS-safe exception handler (2026-11-22):** `@app.exception_handler(Exception)` returns a JSON 500 with CORS headers.
-37. **Dry-run gate (2026-11-25):** `/api/debug-search` returns the `grounding` label for any question without calling the LLM. **Use before deploying any `llm.py` change.**
+37. **Dry-run gate (2026-11-25):** `/api/debug-search` returns the `grounding` label for any question without calling the LLM. Use before deploying any `llm.py` change.
 38. **Grounding prompt wiring (2026-11-24, live 2026-11-26):** `_build_user_message` includes `GROUNDING: {label}`. `SYSTEM_PROMPT` has a `## GROUNDING CHECK` section.
-39. **`llmbroker` experiment (2026-11-27) — REVERTED.** Failed for three reasons: env var mismatch, Gemini 400, stale model 404. **Post-demo fix.**
+39. **`llmbroker` experiment (2026-11-27) — REVERTED.** Failed for three reasons: env var mismatch, Gemini 400, stale model 404. Post-demo fix.
 40. **Token-budget fix TOP_K (2026-11-28) — FIXED THE 2-MINUTE SLOWNESS.** `TOP_K_RESULTS` 4→3. Per-request load dropped. Warm-path latency: 7.2s.
-41. **Partial-mislabeling fix (2026-11-30)** — removed the redundant `overlap_found` check from `_classify_grounding`. **6/6 harness pass.**
+41. **Partial-mislabeling fix (2026-11-30)** — removed the redundant `overlap_found` check from `_classify_grounding`. 6/6 harness pass.
 42. **Eval judge model fix (2026-11-30)** — `llama-3.1-8b-instant` → `openai/gpt-oss-120b`.
 43. **SSE chunking fix (2026-12-01)** — `stream_answer` splits the draft into 200-char chunks + `done` event. Prevents Render's load balancer from buffering.
 44. **Cloudflare Tier 4 restoration (2026-12-01)** — the Tier 4 block had been accidentally removed. Restored.
-45. **Service-type preservation fix (2026-12-02)** — removed the `is_cross_cutting` block from `_postprocess_rewrite`, updated `REWRITER_PROMPT` to forbid stripping service types, added `QUERY_HINT_MAP` safety net. **Fixed the AML/Custody retrieval miss.**
-46. **`LLM_MAX_TOKENS=2000` (2026-12-02) — FIXED THE CUT-OFF.** The reasoning model `gpt-oss-120b` spends tokens on hidden chain-of-thought before the visible answer. With `max_tokens=500` (then 1200), the visible answer was truncated mid-sentence. **`max_tokens=2000` gives the model room for both.** Answer length went from 3,020 chars (cut) to **4,528 chars (complete).**
+45. **Service-type preservation fix (2026-12-02)** — removed the `is_cross_cutting` block from `_postprocess_rewrite`, updated `REWRITER_PROMPT` to forbid stripping service types, added `QUERY_HINT_MAP` safety net. Fixed the AML/Custody retrieval miss.
+46. **`LLM_MAX_TOKENS=2000` (2026-12-02) — FIXED THE CUT-OFF.** The reasoning model `gpt-oss-120b` spends tokens on hidden chain-of-thought before the visible answer. With `max_tokens=500` (then 1200), the visible answer was truncated mid-sentence. `max_tokens=2000` gives the model room for both. Answer length went from 3,020 chars (cut) to 4,528 chars (complete).
+47. **Named-rulebook direct fetch + round-robin interleave (2026-12-05).** `_fetch_named_rulebook_chunks` fetches chunks directly from each named rulebook (`chunks_per_doc = max(1, (top_k*2) // len(named_docs))`) and `retrieve_chunks` round-robins them ahead of the semantic results before trimming. This is the **metadata-aware path**: when the user names a source, fetch it directly instead of hoping semantic search finds it. The semantic path remains the general path.
+48. **Short rulebook name matcher (2026-12-05/06) — FIXED THE ANALOGY QUESTION'S RETRIEVAL MISS.** The exact-substring matcher missed short forms ("the Compliance Rulebook" vs. the canonical `"Compliance and Risk Management Rulebook"`). The fix also tests a short name (everything before the first `" and "`, plus `" Rulebook"` if the short name doesn't already end in `"rulebook"`). Match on either. Verified locally: `DOCS = ['Compliance and Risk Management Rulebook', 'Company Rulebook', 'Compliance and Risk Management Rulebook']`. **Push status UNCONFIRMED.** Edge case to watch: a title that *begins* with `"Rulebook"` (e.g. `"Rulebook and Something Else"`) would short-match on the bare word `"rulebook"` — a false-positive risk if such a title is ever added. No such title exists in the current config.
 
 ---
 
@@ -183,29 +224,32 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 - **✅ Honesty fix (grounding + prompt wiring) — LIVE 2026-11-26.**
 - **✅ 2-minute slowness — FIXED 2026-11-28.**
 - **✅ Partial-mislabeling bug — FIXED 2026-11-30.**
-- **✅ Live-site cut-off — FIXED 2026-12-01/02.** Four stacked causes: rewriter stripping service types, single-SSE-event buffering, Cloudflare Tier 4 removed, `max_tokens` too low for the reasoning model. All fixed.
-- **⚠️ Eval pass rate — UNKNOWN (re-run pending).** The baseline was 50%, inflated by network failures and a retired judge model. **Re-run with the fixed judge model to get the real pass rate.**
-- **⚠️ Web fallback failure — UNFIXED.** FCA and Binance questions. **Diagnostic needed:** `python -c "from app.services.web_search import search_web; print(search_web('What are the FCA rules on stablecoins?'))"`.
+- **✅ Live-site cut-off — FIXED 2026-12-01/02.** Four stacked causes: rewriter stripping service types, single-SSE-event buffering, Cloudflare Tier 4 removed, `max_tokens` too low for the reasoning model.
+- **✅ Short rulebook name matching — FIXED 2026-12-05/06 (verified locally).** Analogy question now returns 2 Compliance + 1 Company.
+- **⚠️ Push + live smoke test for the 2026-12-05/06 retrieval fix — UNCONFIRMED.** See §0. The four checks are in §0 and §11.
+- **⚠️ Eval pass rate — UNKNOWN (re-run pending).** The baseline was 50%, inflated by network failures and a retired judge model. `golden_dataset.json` was modified 2026-12-06 — **pass rate not comparable to the 50% baseline until re-measured from scratch.** Re-run with the fixed judge model (`openai/gpt-oss-120b`).
+- **⚠️ Web fallback failure — UNFIXED.** FCA and Binance questions. `web_search.py` modified 2026-12-06 but contents UNVERIFIED. Diagnostic needed: `python -c "from app.services.web_search import search_web; print(search_web('What are the FCA rules on stablecoins?'))"`.
 - **⚠️ Vague-question bug — UNFIXED.** "Tell me about the rules" answers instead of asking for clarification.
-- **⚠️ Retrieval misses (VARA margin, analogy, multi-rulebook) — UNINVESTIGATED.**
+- **⚠️ Retrieval misses (VARA margin, analogy, multi-rulebook) — PARTIALLY ADDRESSED.** The analogy question is fixed (short rulebook matcher). VARA margin and multi-rulebook remain uninvestigated.
 - **⚠️ `_fix_sections.py` labels NOT in deployed metadata.** Post-demo fix.
 - **🔴 API key rotation — STATUS UNCONFIRMED.** `COHERE_API_KEY` done. Other three unconfirmed. **Before any demo:** confirm all four rotated.
 - **⚠️ VARA-2 weak spot** — Cabinet Decision 111 record-keeping. Not demo-critical.
 - **⚠️ CBN-1 weak spot** — D-SIB 15% answer is web-sourced, not corpus-sourced.
-- **⏸️ CBUAE (Central Bank of the UAE)** — 9 documents staged. **Ready for ingestion.**
+- **⏸️ CBUAE (Central Bank of the UAE)** — 9 documents staged. Ready for ingestion.
 - **⏸️ `llmbroker` — POST-DEMO.**
 - **⏸️ Cloudflare Tier 4 end-to-end verification.**
 - **⏸️ `grounding` field forwarded to frontend UI** (provenance badge).
-- **⚠️ Cohere trial key limits** — 1,000 calls/month.
+- **⚠️ Cohere trial key limits** — 1,000 calls/month. **This is the strategic ceiling. See §13.**
 
 ---
 
 ## 6. Roadblocks & Resolutions (Complete History)
 
-1–107. *(Previous history preserved as documented in prior STATE.md — see 2026-11-30 version for items 1–107.)*
+1–109. *(Previous history preserved as documented in the prior STATE.md — see the 2026-12-02 version for items 1–109, including the four stacked causes of the live-site cut-off and the reasoning-model `max_tokens` lesson.)*
 
-108. **🟢 The live-site cut-off had four stacked causes (2026-12-01/02)** → (a) rewriter stripping service types (fixed), (b) single-SSE-event buffering (fixed by chunking), (c) Cloudflare Tier 4 removed (restored), (d) `max_tokens` too low for the reasoning model's hidden chain-of-thought (fixed by `max_tokens=2000`). **The final decisive fix was `max_tokens=2000`.**
-109. **🟢 The lesson: reasoning models need more `max_tokens` than you think (2026-12-02)** → `gpt-oss-120b` is a reasoning model. It spends ~400–500 tokens on hidden chain-of-thought before the visible answer. With `max_tokens=500`, the visible answer had ~200–300 tokens. With `max_tokens=1200`, ~700–800 tokens. **With `max_tokens=2000`, ~1,500 tokens — enough for a full compliance answer.** **Check `max_tokens` before checking the stream when a reasoning model produces a cut-off answer.**
+110. **🟢 The round-robin interleave had nothing to interleave (2026-12-05).** `_fetch_named_rulebook_chunks` fetched chunks evenly from each named rulebook, and `retrieve_chunks` round-robined them ahead of the semantic results. But if the named-rulebook matcher only matched *one* rulebook, the round-robin was a no-op and the trim kept `top_k` chunks all from that one rulebook. **Fix (2026-12-05):** the direct fetch + round-robin interleave. **The bug this exposed (2026-12-06):** the matcher itself was too strict — see #111.
+111. **🟢 The named-rulebook matcher was exact-substring only (2026-12-06).** `"Compliance and Risk Management Rulebook"` was never matched by `"the Compliance Rulebook"`, so only the Company Rulebook entered `named_docs`, the round-robin had one rulebook, and the trim kept 3 Company chunks. The log line `"[retrieval] Named rulebook chunks injected: 6 (round-robin)"` was technically true but misleading — 6 chunks, all from one rulebook. **Fix:** also test a short name (everything before the first `" and "`, plus `" Rulebook"` if not already suffixed). Match on either. **Verified locally 2026-12-06:** `DOCS = ['Compliance and Risk Management Rulebook', 'Company Rulebook', 'Compliance and Risk Management Rulebook']`. **Push status UNCONFIRMED.**
+112. **🟢 Lesson: the interleave is only as good as the input list (2026-12-06).** A correct round-robin over a list of one is still a list of one. When adding or renaming a rulebook, always test the **short form** users will type, not just the canonical title. Also: the `"[retrieval] Named rulebook chunks injected: N (round-robin)"` log line should probably print the per-document counts (e.g. `3 Company + 3 Compliance`) so the next session can see the imbalance at a glance. **Post-fix improvement, not demo-critical.**
 
 ---
 
@@ -228,7 +272,7 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 - **Cloudflare Tier 4 added (and restored 2026-12-01).**
 - **CBN fused-word demerger.**
 - **Provider/Deployer classification hardened.**
-- **Query hints expanded from 9 to 23+ entries (2026-12-02: added VARA service-type safety net).**
+- **Query hints expanded from 9 to 25+ entries (2026-12-02: VARA service-type safety net; 2026-12-06: company/compliance rulebook entries).**
 - **Conversational synthesis.**
 - **Perplexity-style Source Drawer.**
 - **Draft persistence.**
@@ -253,6 +297,8 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 - **Live-site cut-off fixed (2026-12-01/02)** — four stacked causes, all fixed. The final decisive fix was `max_tokens=2000`.
 - **Service-type preservation (2026-12-02)** — the rewriter no longer strips "Custody", "Exchange", etc.
 - **Complete answers (2026-12-02)** — the reasoning model now has room for hidden chain-of-thought + full visible answer. Answer length: 4,528 chars, ends at a sentence boundary.
+- **Named-rulebook direct fetch + round-robin interleave (2026-12-05)** — production-grade pattern: when the user names a source, fetch it directly instead of hoping semantic search finds it.
+- **Short rulebook name matcher (2026-12-06)** — the analogy question retrieves both rulebooks. Metadata-aware retrieval is now production-grade for the VARA corpus.
 
 ---
 
@@ -269,7 +315,7 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 **Chunks carry a `grounding` field (`strong` / `partial` / `weak` / `ungrounded`). The model sees it via `GROUNDING: {label}` in the prompt. Not yet in the SSE `sources` payload.**
 
 ### `GET /api/jurisdictions` — returns `["AE-Dubai", "EU", "NG-CBN"]`
-### Other endpoints — `/api/health`, `/api/warmup`, `/api/title`, `/api/memory/facts`, **`/api/debug-search` (the dry-run gate)**
+### Other endpoints — `/api/health`, `/api/warmup`, `/api/title`, `/api/memory/facts`, `/api/debug-search` (the dry-run gate)
 
 ---
 
@@ -279,7 +325,7 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 - **Frontend:** Render static site (free tier).
 - **Database:** Supabase (project ref `bqdzealwfriwzxwqfqnd`).
 - **FAISS index:** committed to `backend/faiss_index/` (~15 MB with CBN).
-- **Wordlist:** `backend/data/english_words.txt` (~1,775 words). **Must be committed, not gitignored.**
+- **Wordlist:** `backend/data/english_words.txt` (~1,775 words). Must be committed, not gitignored.
 
 **Render environment variables (must match local `.env`):**
 - `LLM_API_KEY` (Groq), `LLM_BASE_URL`, `LLM_MODEL=openai/gpt-oss-120b`
@@ -287,7 +333,7 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 - `BACKUP_LLM_API_KEY` (OpenRouter), `BACKUP_LLM_BASE_URL`, `BACKUP_LLM_MODEL=meta-llama/llama-3.3-70b-instruct:free`
 - `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.8-flash`
 - `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_MODEL=@cf/meta/llama-3.1-8b-instruct-fp8`
-- `TAVILY_API_KEY`, `SERPER_API_KEY`, `COHERE_API_KEY` (**rotated 2026-11-22**)
+- `TAVILY_API_KEY`, `SERPER_API_KEY`, `COHERE_API_KEY` (rotated 2026-11-22)
 - `SUPABASE_URL`, `SUPABASE_KEY`, `PORT`
 
 **Render start command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT --timeout-keep-alive 120`
@@ -311,17 +357,17 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 - **Alternative when DeepSeek caps:** Qwen Code (1,000 free requests/day, terminal agent), Kimi K2.7 Code (free chat + CLI quota, open weights), GLM-4.7-Flash (free API). **The `Project Overview.txt` is the model-agnostic bridge.**
 
 ### Free tier limits (know these before a demo)
-- **Groq:** 200,000 tokens/day + **8,000 tokens/minute**. Resets midnight UTC. **For Terry's demo, do not run more than 10 questions before the call.**
+- **Groq:** 200,000 tokens/day + **8,000 tokens/minute**. Resets midnight UTC. For Terry's demo, do not run more than 10 questions before the call.
 - **OpenRouter:** 50 req/day.
 - **Gemini:** 15 RPM / 1,500 req/day.
 - **Cloudflare Workers AI:** 10,000 Neurons/day.
-- **Cohere:** 1,000 calls/month per trial account.
+- **Cohere:** 1,000 calls/month per trial account. **This is the strategic ceiling. See §13.**
 - **Render:** free tier auto-sleeps after 15 min idle; cron-job.org pings keep it warm.
 
-### Token-discipline rules (2026-12-02)
+### Token-discipline rules (2026-12-06)
 1. **The local harness is the first gate.** `python -m app.services.retrieval` — 6 Cohere calls, zero Groq tokens.
 2. **The dry-run is the second gate.** `/api/debug-search` — read-only, no LLM call.
-3. **The full eval is the third gate.** ~40k Groq tokens for 20 questions (with `max_tokens=2000`).
+3. **The full eval is the third gate.** ~40k Groq tokens for 20 questions (with `max_tokens=2000`). **More if `golden_dataset.json` now has more/changed questions.**
 4. **The live-site stream test is the fourth gate.** Always test the full stream end-to-end on the live site after any change to `stream_answer` or the SSE format.
 5. **Redrafts are expensive.** Full-file redrafts only when requested.
 6. **DeepSeek's 24-hour cap is the hard constraint.** Plan every session. When it caps, switch to Qwen Code or Kimi with the `Project Overview.txt`.
@@ -329,6 +375,7 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 8. **When the app is slow, check the token load before the infrastructure.** The 2-minute slowness was the token budget, not the cold start.
 9. **When a reasoning model produces a cut-off answer, check `max_tokens` before checking the stream.** The hidden chain-of-thought tokens count against the budget.
 10. **The eval is the diagnostic that finds what the five test questions miss.**
+11. **A passing local harness does not prove a passing live site.** The 2026-12-01/02 cut-off passed locally and failed on Render. Always run the live-site stream test after a deploy. **Same rule now applies to the 2026-12-06 retrieval fix — push + smoke test UNCONFIRMED.**
 
 ---
 
@@ -336,30 +383,34 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 
 ### ✅ DONE (deployed to Render, verified on live site 2026-12-02)
 - All backend endpoints; Supabase per-browser isolation; VARA + EU + CBN corpora; three-trigger web fallback; dual-provider web search; honest refusal; exact page deep-linking; legal citation formatting; cross-regulation flags; dynamic retrieval broadening; prompt injection guard; hybrid search; Critic Agent (advisory); cold-start UX; cron keep-alive; Perplexity-style source drawer; conversational synthesis; role classification precision; draft persistence; Cohere timeout resilience; Phase 3 Eval Harness; CORS-safe exception handler.
-- **All 12 base fixes.**
-- **Provider/Deployer fix (EU-2) — real.**
-- **High-risk dates fix (EU-1) — real.**
-- **Article 13 fix (EU-3) — real.**
-- **`grounding` classifier** — behavior-preserving.
-- **Content-containment check** — fixed 2026-11-25. Harness 5/5. Live 5/5.
-- **EU shatter cleaner** — applied to index.
-- **Rewriter guard** — `Article N` queries skip the rewriter.
-- **Cohere key rotation on Render** — B2 works.
-- **CORS-safe exception handler** — future 500s show the real error.
-- **Honesty fix (M1) — live 2026-11-26.** All five tests pass.
-- **Token-budget fix TOP_K (2026-11-28)** — warm-path latency 7.2s (was 2 min).
-- **Partial-mislabeling fix (2026-11-30)** — removed `overlap_found` check. 6/6 harness pass.
-- **Eval judge model fix (2026-11-30)** — `llama-3.1-8b-instant` → `openai/gpt-oss-120b`.
-- **SSE chunking fix (2026-12-01)** — `stream_answer` chunks the draft into 200-char events.
-- **Cloudflare Tier 4 restoration (2026-12-01)** — the 4-tier waterfall is fully operational.
-- **Service-type preservation fix (2026-12-02)** — the rewriter no longer strips "Custody", "Exchange", etc.
-- **`LLM_MAX_TOKENS=2000` (2026-12-02) — FIXED THE CUT-OFF.** Answer length: 4,528 chars, complete.
+- All 12 base fixes.
+- Provider/Deployer fix (EU-2) — real.
+- High-risk dates fix (EU-1) — real.
+- Article 13 fix (EU-3) — real.
+- `grounding` classifier — behavior-preserving.
+- Content-containment check — fixed 2026-11-25. Harness 5/5. Live 5/5.
+- EU shatter cleaner — applied to index.
+- Rewriter guard — `Article N` queries skip the rewriter.
+- Cohere key rotation on Render — B2 works.
+- CORS-safe exception handler — future 500s show the real error.
+- Honesty fix (M1) — live 2026-11-26. All five tests pass.
+- Token-budget fix TOP_K (2026-11-28) — warm-path latency 7.2s (was 2 min).
+- Partial-mislabeling fix (2026-11-30) — removed `overlap_found` check. 6/6 harness pass.
+- Eval judge model fix (2026-11-30) — `llama-3.1-8b-instant` → `openai/gpt-oss-120b`.
+- SSE chunking fix (2026-12-01) — `stream_answer` chunks the draft into 200-char events.
+- Cloudflare Tier 4 restoration (2026-12-01) — the 4-tier waterfall is fully operational.
+- Service-type preservation fix (2026-12-02) — the rewriter no longer strips "Custody", "Exchange", etc.
+- `LLM_MAX_TOKENS=2000` (2026-12-02) — fixed the cut-off. Answer length: 4,528 chars, complete.
+
+### ✅ VERIFIED LOCALLY, PUSH STATUS UNCONFIRMED
+- **Short rulebook name matcher (2026-12-06).** `_fetch_named_rulebook_chunks` now matches short forms. Analogy question returns 2 Compliance + 1 Company. **This is the file to confirm first if the live site regresses.** See §0 for the four confirmation checks.
 
 ### ⏸️ BLOCKED / PENDING
-- **Re-run the eval with the fixed judge model** — the real pass rate. **Next step.**
-- **Fix the web fallback** (FCA, Binance) — diagnostic first.
+- **Confirm the 2026-12-06 push + live smoke test.** Four checks in §0. Rollback: `git revert HEAD --no-edit && git push origin main`.
+- **Re-run the eval with the fixed judge model** — the real pass rate. **`golden_dataset.json` was modified 2026-12-06; the pass rate is not comparable to the 50% baseline until re-measured from scratch.**
+- **Fix the web fallback** (FCA, Binance) — diagnostic first. `web_search.py` modified 2026-12-06 but contents unverified.
 - **Fix the vague-question clarification** — prompt change.
-- **Investigate the retrieval misses** (VARA margin, analogy, multi-rulebook).
+- **Investigate the remaining retrieval misses** (VARA margin, multi-rulebook). The analogy miss is fixed.
 - **CBUAE ingestion** — after the eval fixes. 9 PDFs staged.
 - **`llmbroker`** — post-demo.
 - Cloudflare Tier 4 end-to-end.
@@ -367,6 +418,7 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 - API key rotation — `COHERE_API_KEY` done, other three unconfirmed.
 - `_fix_sections.py` labels not in deployed metadata — post-demo fix.
 - **Overfitting fix (LLM-as-judge)** — post-demo design decision.
+- **The token problem — see §13.** Four distinct ceilings; pick one to solve first.
 
 ### 🟡 KNOWN WEAK SPOTS (not demo-critical)
 - **Grounding check is a heuristic** — post-demo: LLM-as-judge.
@@ -377,66 +429,87 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 - **Two cosmetic EU cleaner issues:** `way ,` and `person maybe`. Harmless.
 - **Web fallback failure** (FCA, Binance) — unfixed.
 - **Vague-question bug** — unfixed.
+- **Short-name matcher edge case:** a title beginning with the word "Rulebook" would short-match on the bare word. No such title exists today.
+- **The `"[retrieval] Named rulebook chunks injected: N (round-robin)"` log line does not print per-document counts.** A future session can't see the imbalance from the log alone.
 
 ### ⏳ NEXT (in order)
 
-**1. Re-run the eval with the fixed judge model.** `python eval/run_eval.py`. Paste the pass rate and the failures. **The real baseline.** (~40k Groq tokens.)
+**1. Confirm the 2026-12-06 push + live smoke test.** Four checks in §0. This is the first thing a fresh chat should do. If it regressed, `git revert HEAD --no-edit && git push origin main`.
 
-**2. Fix the web fallback.** Diagnostic: `python -c "from app.services.web_search import search_web; print(search_web('What are the FCA rules on stablecoins?'))"`.
+**2. Re-run the eval with the fixed judge model.** `python eval/run_eval.py`. Paste the pass rate and the failures. **The real baseline — but note `golden_dataset.json` was modified, so this is a fresh baseline, not a re-measurement of the 50%.**
 
-**3. Fix the vague-question clarification.** Add a clarification rule to `SYSTEM_PROMPT`.
+**3. Fix the web fallback.** Diagnostic: `python -c "from app.services.web_search import search_web; print(search_web('What are the FCA rules on stablecoins?'))"`.
 
-**4. Investigate the retrieval misses.** Run the VARA margin, analogy, and multi-rulebook questions locally.
+**4. Fix the vague-question clarification.** Add a clarification rule to `SYSTEM_PROMPT`.
 
-**5. CBUAE ingestion.** After the eval fixes, the next chapter.
+**5. Investigate the remaining retrieval misses.** Run the VARA margin and multi-rulebook questions locally.
 
-**The four-gate discipline:** local harness → dry-run → full eval → **live-site stream test.**
+**6. CBUAE ingestion.** After the eval fixes.
+
+**7. Solve the token problem (§13).** The strategic ceiling is Cohere 1,000 calls/month. The demo ceiling is Groq 200k/day. The latency ceiling is Groq 8k/min. Pick one.
+
+**The four-gate discipline:** local harness → dry-run → full eval → live-site stream test.
 
 ---
 
 ## 12. Next Chat Opening Prompt (Copy-Paste)
 
-> Resuming the Multi-Jurisdiction Regulatory Knowledge Base (VARA + EU + CBN). **Last session (2026-12-02) FIXED the live-site cut-off.** It had four stacked causes: (1) the rewriter was stripping "Custody" from AML queries (fixed by removing the `is_cross_cutting` block and updating `REWRITER_PROMPT`), (2) `stream_answer` sent one large SSE event that Render's load balancer buffered (fixed by chunking into 200-char events), (3) Cloudflare Tier 4 had been removed (restored), (4) **`LLM_MAX_TOKENS` was too low for the reasoning model's hidden chain-of-thought (fixed by `LLM_MAX_TOKENS=2000`).** The final decisive fix was `max_tokens=2000` — the answer length went from 3,020 chars (cut) to **4,528 chars (complete, ends at a sentence boundary).**
+> Resuming the Multi-Jurisdiction Regulatory Knowledge Base (VARA + EU + CBN).
 >
-> **The app is now fast, honest, and complete:** the honesty fix (M1) is live. All five tests pass: B1/B3/B2/A answer with citations in ~7s, Article 99 refuses. Warm-path latency: 7.2s. **The AML/Custody question now produces a complete answer.** The `llmbroker` experiment is reverted. The 4-tier LLM waterfall is fully operational.
+> **Two sessions since the 2026-12-02 STATE.md:**
+> 1. **2026-12-05 — named-rulebook direct fetch + round-robin interleave.** `_fetch_named_rulebook_chunks` fetches chunks directly from each named rulebook, and `retrieve_chunks` round-robins them ahead of the semantic results before trimming. Production-grade pattern: when the user names a source, fetch it directly.
+> 2. **2026-12-06 — short rulebook name matcher.** The exact-substring matcher missed short forms ("the Compliance Rulebook" vs. the canonical `"Compliance and Risk Management Rulebook"`). The fix also tests a short name (everything before the first `" and "`, plus `" Rulebook"` if not already suffixed). **Verified locally:** `DOCS = ['Compliance and Risk Management Rulebook', 'Company Rulebook', 'Compliance and Risk Management Rulebook']`. **Push status UNCONFIRMED at the time of writing.**
 >
-> **The next chapter is the eval-fix loop:** re-run the eval → fix the top failures → re-run. The web fallback and vague-question bugs are the known failures. After the eval is clean, CBUAE ingestion.
+> **FIRST THING TO DO:** confirm the 2026-12-06 push + live smoke test. Four checks: `git log --oneline -5` (commit exists), `git status` (tree clean or intentional), Render backend logs (`Build successful` / `Uvicorn running`), live-site analogy question (both rulebooks in the Sources drawer). If regressed: `git revert HEAD --no-edit && git push origin main`.
+>
+> **Also unconfirmed:** `web_search.py` and `golden_dataset.json` were modified in the same working tree. Treat the web fallback as ⚠️ UNFIXED until the diagnostic passes. Treat the eval pass rate as **not comparable to the 50% baseline** until re-measured from scratch.
+>
+> **The app is now:** fast, honest, streams completely, produces complete answers, and retrieves named rulebooks correctly. The cut-off fix (`LLM_MAX_TOKENS=2000`) is live. The short-rulebook-name fix is locally verified, pending push confirmation.
+>
+> **The next chapter:** (a) confirm the push, (b) re-run the eval → fix top failures → re-run, (c) fix the web fallback and vague-question bugs, (d) CBUAE ingestion, (e) **solve the token problem (§13) — the free-tier ceilings that determine how many users the app can actually serve.**
 >
 > **What the app is:** RAG chat over regulatory rulebooks. User picks a jurisdiction (AE-Dubai/VARA, EU/AI Act, NG-CBN, soon AE-CBUAE), asks a question, gets a grounded answer with citations. Hybrid retrieval (BM25+FAISS+RRF), Perplexity-style Source Drawer, honest refusal, dual-provider web fallback (Tavily+Serper). **4,684 chunks across 3 jurisdictions, 27 documents.**
 >
 > **Current 4-tier LLM waterfall:** Groq → Gemini → OpenRouter → Cloudflare. Critic (Reflexion) is ADVISORY ONLY.
 >
-> **Critical config values (UPDATED 2026-12-02):** `TOP_K_RESULTS=3`, **`LLM_MAX_TOKENS=2000`**. **The reasoning model needs ~2,000 tokens for hidden chain-of-thought + visible answer.** The earlier 500 and 1200 values truncated the visible answer.
+> **Critical config values:** `TOP_K_RESULTS=3`, **`LLM_MAX_TOKENS=2000`**. The reasoning model needs ~2,000 tokens for hidden chain-of-thought + visible answer.
 >
-> **The cut-off fix (2026-12-01/02):**
-> - `llm.py` `_postprocess_rewrite` — **removed the `is_cross_cutting` block** that was deleting "custody", "exchange", etc. from queries about AML/governance.
-> - `llm.py` `REWRITER_PROMPT` — **updated to explicitly forbid stripping service types.**
-> - `config.py` `QUERY_HINT_MAP` — **added VARA service-type safety net** ("custody" → ["Custody Services", "Custody"], etc.).
-> - `llm.py` `stream_answer` — **chunked the draft into 200-char SSE events** to prevent Render's load balancer from buffering. Added `{"type": "done"}` event.
-> - `llm.py` `generate_answer` — **restored Cloudflare Tier 4** (was accidentally removed).
-> - **`.env` + Render `LLM_MAX_TOKENS=2000`** — the decisive fix. The reasoning model needed the budget.
+> **The 2026-12-05/06 changes (retrieval):**
+> - `retrieval.py` `_fetch_named_rulebook_chunks` — also tests a **short name** for each canonical title (everything before the first `" and "`, plus `" Rulebook"` if not already suffixed). Match on either the short form or the full title.
+> - `retrieval.py` `retrieve_chunks` — **round-robin interleave** of the named-rulebook chunks ahead of the semantic results, **then** `chunks[:top_k]`. The interleave was added 2026-12-05; the short-name matcher was added 2026-12-06.
+> - `config.py` `QUERY_HINT_MAP` — added `"company rulebook"` and `"compliance rulebook"` entries.
 >
-> **Test status (live site, 2026-12-02):**
-> - A (VARA staking) — ✅ Custody Services Rulebook Part 2 p. 16/20. **Latency: ~7s.**
+> **The 2026-12-01/02 cut-off fix (still live):**
+> - `llm.py` `_postprocess_rewrite` — removed the `is_cross_cutting` block that was deleting "custody", "exchange", etc.
+> - `llm.py` `REWRITER_PROMPT` — explicitly forbids stripping service types.
+> - `config.py` `QUERY_HINT_MAP` — VARA service-type safety net.
+> - `llm.py` `stream_answer` — 200-char SSE events + `{"type": "done"}`.
+> - `llm.py` `generate_answer` — restored Cloudflare Tier 4.
+> - `.env` + Render `LLM_MAX_TOKENS=2000`.
+>
+> **Test status:**
+> - A (VARA staking) — ✅ Custody Services Rulebook Part 2 p. 16/20. Latency: ~7s.
 > - B1 (EU Provider/Deployer) — ✅ "You are a Deployer (not a Provider)."
 > - B3 (EU high-risk dates) — ✅ Full timeline: 2 Feb 2025, 2 Aug 2026, 2 Dec 2027, 2 Aug 2028, 27 Jul 2026.
 > - B2 (EU Article 13) — ✅ Cites p. 21 with real content.
-> - Article 99 — ✅ **Refuses.**
-> - VARA AML — ✅ **6/6 harness pass** (was `partial`, now `strong`).
-> - **AML/Custody — ✅ FIXED 2026-12-02. Live site now produces a complete 4,528-char answer.**
+> - Article 99 — ✅ Refuses.
+> - VARA AML — ✅ 6/6 harness pass.
+> - AML/Custody — ✅ Complete 4,528-char answer (2026-12-02).
+> - **VARA analogy (Company vs. Compliance) — ✅ 2 Compliance + 1 Company (2026-12-06, local only; live smoke test UNCONFIRMED).**
 >
 > **Known issues:**
-> - **Eval pass rate** — re-run with the fixed judge model (`openai/gpt-oss-120b`) to get the real pass rate. **This is the next step.**
-> - **Web fallback failure** (FCA, Binance) — diagnostic needed.
+> - **2026-12-06 push + live smoke test — UNCONFIRMED.** First thing to check.
+> - **Eval pass rate** — re-run with the fixed judge model (`openai/gpt-oss-120b`). `golden_dataset.json` modified 2026-12-06 — pass rate not comparable to the 50% baseline until re-measured.
+> - **Web fallback failure** (FCA, Binance) — diagnostic needed. `web_search.py` modified but unverified.
 > - **Vague-question bug** — "Tell me about the rules" should ask for clarification.
-> - **Retrieval misses** (VARA margin, analogy, multi-rulebook) — check the answers.
+> - **Remaining retrieval misses** (VARA margin, multi-rulebook) — uninvestigated.
 > - **`_fix_sections.py` labels NOT in deployed metadata** — post-demo fix.
-> - **`COHERE_API_KEY` is the new trial key** (rotated on Render 2026-11-22). Trial cap 1,000 calls/month.
+> - **`COHERE_API_KEY` is the new trial key** (rotated 2026-11-22). Trial cap 1,000 calls/month.
 >
-> **Free tier limits:** Groq 200k tokens/day + 8k TPM. For demo, max 10 questions. OpenRouter 50 req/day. Gemini 15 RPM / 1,500 req/day. Cloudflare 10k Neurons/day. **Cohere 1,000 calls/month per trial key.**
+> **Free tier limits:** Groq 200k tokens/day + 8k TPM. For demo, max 10 questions. OpenRouter 50 req/day. Gemini 15 RPM / 1,500 req/day. Cloudflare 10k Neurons/day. **Cohere 1,000 calls/month per trial key — this is the strategic ceiling.**
 > **DeepSeek limit:** 24-hour cap. When capped, switch to **Qwen Code** or **Kimi K2.7 Code** with the `Project Overview.txt`.
 >
-> **Security (UNCONFIRMED):** the 2026-11-09 note required rotation of four keys. `COHERE_API_KEY` is done. The other three are unconfirmed. **Before any demo:** confirm all rotated, local `.env` updated, Render env vars updated, one local question tested. **Never paste keys into chat.**
+> **Security (UNCONFIRMED):** `COHERE_API_KEY` rotated. The other three unconfirmed. **Before any demo:** confirm all rotated, local `.env` updated, Render env vars updated, one local question tested. Never paste keys into chat.
 >
 > **Token discipline:** local harness = free (6 Cohere, zero Groq). Dry-run = free. Full eval = ~40k Groq tokens. Redrafts = expensive. **When a reasoning model produces a cut-off answer, check `max_tokens` before checking the stream.**
 >
@@ -447,46 +520,74 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 > - Groq TPD exhaustion — pace the demo (max 10 questions).
 > - Answer variance — `LLM_TEMPERATURE=0.1`. One-line change to `0.0` if needed.
 > - Two cosmetic EU cleaner issues: `way ,` and `person maybe`. Harmless.
+> - Short-name matcher edge case: a title beginning with the word "Rulebook" would short-match on the bare word. No such title today.
 >
-> **Recommended next action:** re-run the eval with the fixed judge model. Then fix the web fallback and the vague-question bug. Then CBUAE.
+> **Recommended next action:** confirm the 2026-12-06 push + live smoke test. Then re-run the eval. Then the web fallback and vague-question bugs. Then CBUAE. Then **§13 (the token problem).**
 >
-> **Alternative next actions:** [RE-RUN EVAL / FIX WEB FALLBACK / FIX VAGUE QUESTION / CBUAE INGESTION / DEMO TO TERRY / LLM-AS-JUDGE / RE-RUN SECTION LABELS / CONFIRM KEY ROTATION / OTHER].
+> **Alternative next actions:** [CONFIRM PUSH / RE-RUN EVAL / FIX WEB FALLBACK / FIX VAGUE QUESTION / CBUAE INGESTION / DEMO TO TERRY / LLM-AS-JUDGE / CONFIRM KEY ROTATION / TOKEN #4 / TOKEN #3 / TOKEN ALL / OTHER].
 >
 > **Terry's stated long-term plan (2026-11-09):** "approach firms who want to build a knowledge management system and help them implement so they bear the costs." The app is the POC that demonstrates the pattern; the CBN and CBUAE ingestions are proof that new regulator corpora can be added without code changes. Future work should focus on making corpus-repointing frictionless — and on **verifying corpus extraction quality per regulator before declaring a fix "verified."**
-```
 
 ---
 
-## What changed vs. the 2026-11-30 version — and why
+## 13. The Token Problem (NEW — the next strategic chapter)
 
-**Status line:** 🟢 — the app is **fast, honest, streams completely, and produces complete answers**. The cut-off is fixed.
+The app works. The remaining constraint on real users is **free-tier token budgets**. There are four distinct ceilings, and the fix for each is different. This section exists so a fresh chat can pick one without re-deriving the analysis.
 
-**§0:** complete rewrite. The cut-off had four stacked causes: rewriter stripping service types, single-SSE-event buffering, Cloudflare Tier 4 removed, and `max_tokens` too low for the reasoning model. The final decisive fix was `max_tokens=2000`.
+| # | Ceiling | Limit | What it caps | Fix shape |
+|---|---|---|---|---|
+| **1** | Groq TPM (tokens per minute) | 8,000/min | How fast two requests in the same minute can complete before the per-minute budget is exhausted mid-stream | Smaller per-request token load (fewer chunks, smaller prompt, dynamic `max_tokens`) |
+| **2** | Groq TPD (tokens per day) | 200,000/day | How many user questions the app can answer per day (~50 at ~4k tokens each) | Same as #1, plus request budget / fallback to Tier 2 when TPD is near cap |
+| **3** | **Cohere trial (1,000 calls/month)** | 1,000/month | **The strategic ceiling — ~33 user questions/day, or ~1,000/month, period.** | **Reduce Cohere calls (cache embeddings, batch, skip rewriter) or move off Cohere.** |
+| **4** | `LLM_MAX_TOKENS=2000` on every answer | 2,000/output | Short answers waste budget on unused output | **Dynamic `max_tokens`**: estimate needed length from grounding label + question complexity. e.g. `ungrounded` → 400, `strong` + short Q → 1200, `strong` + long Q → 2000. |
+
+**Recommended order (Confidence: MEDIUM — depends on what Olu wants to prioritize):**
+
+1. **#4 first** — cheapest immediate win, one file (`llm.py`), ~20 lines, no new deps, measurable. Reduces #1 and #2 as a side effect.
+2. **#1 next** — re-check TPM headroom with the smaller caps. May already be fine.
+3. **#2 next** — TPD becomes the visible constraint once #4 and #1 are tuned.
+4. **#3 last** — the strategic fix. Needs a design decision (cache key, cache store: in-memory LRU vs. Supabase table, fallback on cache miss). Biggest change, biggest impact, but not a one-line fix.
+
+**The honest read:** if this goes anywhere near production with multiple users, **#3 (Cohere) is the real ceiling.** 1,000/month is ~33/day. Free tier will not survive Terry showing it to two prospects in the same week. #4 and #1 and #2 are demo-day concerns; #3 is the "can this be a product" concern.
+
+**This section is the plan. The next session picks one of the four and plans it properly (Section E — decompose, propose, wait for approval).**
+
+---
+
+## What changed vs. the 2026-12-02 version — and why
+
+**Status line:** 🟢 — the app now also **retrieves named rulebooks correctly** (locally verified 2026-12-06). Push status of that fix is UNCONFIRMED and recorded as such.
+
+**§0:** complete rewrite. The 2026-12-05/06 retrieval fix is the headline. The `git status` drift (`config.py`, `web_search.py`, `golden_dataset.json`) is recorded honestly as UNVERIFIED. The four post-push confirmation checks are in §0 and §11. The rollback command is in §0 and §11.
 
 **§2:** unchanged (4,684 chunks).
 
-**§3:** added the **`LLM_MAX_TOKENS=2000` row** to the backend stack table. Updated the streaming row to note the 200-char chunking.
+**§3:** added two new backend rows — **short rulebook name matcher** and **rulebook query hints**. Updated the `Web Search` row to note `web_search.py` is modified-but-unverified. The `Streaming` and `Grounding classifier` rows are unchanged.
 
-**§4:** updated item 20 (`LLM_MAX_TOKENS=2000`). **Items 43–46:** the SSE chunking, Cloudflare Tier 4 restoration, service-type preservation, and `max_tokens=2000` fixes.
+**§4:** updated item 22 (QUERY_HINT_MAP now 25+ entries). Added items **47** (named-rulebook direct fetch + round-robin interleave, 2026-12-05) and **48** (short rulebook name matcher, 2026-12-05/06, with the edge-case note).
 
-**§5:** the live-site cut-off is ✅ **FIXED**. The eval pass rate is ⚠️ (re-run pending). Web fallback and vague-question are ⚠️ (unfixed).
+**§5:** added ✅ short-rulebook-name fix, ⚠️ push+smoke-test unconfirmed, updated the eval-pass-rate note (`golden_dataset.json` modified → fresh baseline), updated the retrieval-misses note (analogy fixed, VARA margin + multi-rulebook still open), added a pointer to §13.
 
-**§6 items 108–109:** the four stacked causes and the reasoning-model lesson.
+**§6 items 110–112:** the round-robin-needs-an-input-list bug, the exact-substring matcher bug, and the "test the short form users will type" lesson.
 
-**§7:** added **complete answers (2026-12-02)** as a breakthrough. The reasoning model now has room for hidden chain-of-thought + full visible answer.
+**§7:** added **named-rulebook direct fetch + round-robin interleave (2026-12-05)** and **short rulebook name matcher (2026-12-06)** as breakthroughs.
 
-**§8:** updated the API contract to note the chunked `text` events and the `done` event.
+**§8:** unchanged (API contract is unchanged by this session's work).
 
-**§9:** updated `LLM_MAX_TOKENS=2000` in the Render env vars.
+**§9:** unchanged (Render env vars unchanged).
 
-**§10:** added token-discipline rule #9: **when a reasoning model produces a cut-off answer, check `max_tokens` before checking the stream.**
+**§10:** added token-discipline rule #11 (a passing local harness does not prove a passing live site — same rule now applies to the 2026-12-06 retrieval fix).
 
-**§11:** restructured. The eval-fix loop is still the next chapter. The four-gate discipline now includes the live-site stream test.
+**§11:** restructured. Added a **"✅ VERIFIED LOCALLY, PUSH STATUS UNCONFIRMED"** section between DONE and PENDING. NEXT reordered: confirm push first, then eval, then web fallback, then vague-question, then remaining retrieval misses, then CBUAE, then §13.
 
-**§12:** complete rewrite. Opening paragraph records the four stacked causes and the final fix (`max_tokens=2000`). Test status shows the AML/Custody question now produces a complete 4,528-char answer. The recommended action is re-running the eval.
+**§12:** complete rewrite. Records the 2026-12-05/06 changes, the four confirmation checks, the unverified drift, the new test status (analogy question now 2 Compliance + 1 Company), and the new alternative actions including `TOKEN #4 / TOKEN #3 / TOKEN ALL`.
+
+**§13:** new section. The four token ceilings, the recommended order, and the honest read that Cohere is the strategic ceiling.
 
 **Confidence:**
-- **HIGH** that this reflects the code and the live-site state as of 2026-12-02.
-- **HIGH** that a fresh AI reading §12 will know: the app is fast, honest, streams completely, and produces complete answers; the cut-off had four stacked causes; and the next step is re-running the eval.
-- **HIGH** that the reasoning-model lesson (`max_tokens=2000`) is recorded — it's the decisive production-grade insight from this session.
+- **HIGH** that the retrieval fix itself is correct (we saw the proof: `DOCS = ['Compliance and Risk Management Rulebook', 'Company Rulebook', 'Compliance and Risk Management Rulebook']`).
+- **HIGH** that this STATE.md accurately records **push status as UNCONFIRMED** — because I did not see `git push` succeed or the Render deploy log. A fresh chat will (correctly) treat that as the first thing to check.
+- **HIGH** that the token problem is now formally captured in §13 — it's the next strategic chapter and the new chat will find it there.
+- **MEDIUM** on whether `web_search.py` and `golden_dataset.json` contain finished, intended changes. I did not see their diffs. The STATE.md honestly says so.
 - **HIGH** that the security note is honest — `COHERE_API_KEY` is done, the other three are unconfirmed.
+```
