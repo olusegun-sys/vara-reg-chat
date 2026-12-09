@@ -15,10 +15,26 @@ DATA_DIR = BASE_DIR / "data"
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b").strip()
-LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
+
+# === CHANGED 2026-12-08: temperature default lowered from 0.1 to 0.0 ===
+# The eval regression on 2026-12-08 showed three of four failures
+# (web_nigeria_binance, vague_question, vara_custody_aml) are
+# non-deterministic at temperature=0.1. The same question produced
+# different answers/keywords/retrieval paths on consecutive runs.
+# For a compliance tool, deterministic answers are worth more than
+# slightly more natural-sounding prose. The env var still overrides.
+# Reasoning: a compliance answer that varies run-to-run cannot be
+# audited, cited, or relied upon. Determinism is a feature.
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.0"))
+# === END CHANGED ===
 
 # CHANGED 2026-11-28: reduced from 700 to 500 to fit two requests in Groq's 8,000 TPM window.
-LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "800"))
+# === CHANGED 2026-12-08: default raised from 800 to 2000 to match the 2026-12-02 fix ===
+# The 2026-12-02 cut-off fix proved the reasoning model needs 2000 tokens for
+# hidden chain-of-thought + visible answer. Leaving the default at 800 means a
+# fresh deploy without the Render env var would re-introduce the cut-off.
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "2000"))
+# === END CHANGED ===
 
 # --- LLM Provider Settings (Backups) ---
 BACKUP_LLM_API_KEY = os.getenv("BACKUP_LLM_API_KEY", "").strip()
@@ -62,6 +78,14 @@ QUERY_HINT_MAP = {
     "deadline": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027"],
     "when do high-risk": ["Regulation (EU) 2026/1744", "Digital Omnibus", "2 December 2027"],
     "article 50": ["Article 50", "transparency obligations", "synthetic content"],
+    # === CHANGED 2026-12-08: hint for the "transparency obligations" phrasing ===
+    # The eval's eu_transparency_art50 question is phrased "What are the transparency
+    # obligations for AI systems that interact with humans?" — it does NOT contain
+    # "article 50", so the existing hint never fired and semantic search preferred
+    # the 2026 Omnibus over the 2024 AI Act. This hint fires on the transparency
+    # phrasing and points retrieval at Article 50 of the 2024 AI Act.
+    "transparency obligations": ["Article 50", "transparency", "AI systems that interact with humans", "Regulation (EU) 2024/1689"],
+    # === END CHANGED ===
     "article 13": ["Article 13", "instructions for use", "high-risk AI systems", "Regulation (EU) 2024/1689"],
     "provider or a deployer": ["Provider", "Deployer", "Distributor", "Article 25", "Article 26", "Regulation (EU) 2024/1689"],
     "high-risk classification": ["Article 6", "Annex III", "Regulation (EU) 2024/1689"],

@@ -26,14 +26,56 @@ def _out_of_scope_regex() -> re.Pattern:
 
 _OUT_OF_SCOPE_RE = _out_of_scope_regex()
 
-def _needs_web_fallback(question: str, chunks: list) -> tuple:
+# === CHANGED 2026-12-09: broadened topic-word matcher ===
+_TOPIC_STOPWORDS = {
+    "rulebook", "services", "service", "guidance", "and", "the", "of",
+    "on", "for", "in", "to", "a", "an",
+}
+
+def _rulebook_topic_words(title: str) -> list:
+    words = re.findall(r"\b[a-z0-9\-]+\b", title.lower())
+    return [w for w in words if len(w) >= 4 and w not in _TOPIC_STOPWORDS]
+
+def _question_names_corpus_rulebook(question: str, jurisdiction: str) -> bool:
+    question_lower = question.lower()
+    for doc in config.JURISDICTIONS.get(jurisdiction, {}).get("documents", []):
+        title_lower = doc["title"].lower()
+
+        if title_lower in question_lower:
+            return True
+
+        short_lower = title_lower.split(" and ")[0].strip()
+        if short_lower and "rulebook" in title_lower:
+            candidate = short_lower + " rulebook" if not short_lower.endswith("rulebook") else short_lower
+            if candidate in question_lower:
+                return True
+
+        topic_words = _rulebook_topic_words(doc["title"])
+        if len(topic_words) >= 2:
+            matches = sum(1 for w in topic_words if w in question_lower)
+            if matches >= 2:
+                return True
+        elif len(topic_words) == 1:
+            if topic_words[0] in question_lower and re.search(
+                r"\b(rule|rules|obligation|obligations|requirement|requirements|compliance)\b",
+                question_lower,
+            ):
+                return True
+    return False
+# === END CHANGED ===
+
+
+def _needs_web_fallback(question: str, chunks: list, jurisdiction: str) -> tuple:
     if _OUT_OF_SCOPE_RE.search(question):
         if len(question.split()) < 40:
             return True, "out-of-scope jurisdiction mentioned"
     if retrieval.is_low_confidence(chunks):
+        if chunks and _question_names_corpus_rulebook(question, jurisdiction):
+            return False, "low confidence but named rulebook in corpus — staying on corpus"
         best = min((c.get("distance", 99) for c in chunks), default=99)
         return True, f"low retrieval confidence (best distance={best:.3f})"
     return False, ""
+
 
 def _answer_refused(answer_text: str) -> bool:
     if not answer_text:
@@ -41,19 +83,57 @@ def _answer_refused(answer_text: str) -> bool:
     lower = answer_text.lower()
     return any(pattern.lower() in lower for pattern in config.REFUSAL_PATTERNS)
 
-# FIX (2026-12-02): Return a third value (active_jurisdiction) to signal 
-# that the LLM should treat this as a global web search, not bound by the user's selected jurisdiction.
+
+def _web_source_is_relevant(source: dict, question: str) -> bool:
+    title = (source.get("document") or source.get("title") or "").lower()
+    if not title:
+        return False
+    stopwords = {
+        "what", "when", "where", "which", "who", "whom", "why", "how",
+        "the", "and", "or", "but", "for", "from", "with", "without", "into",
+        "this", "that", "these", "those", "there", "here", "have", "has",
+        "had", "was", "were", "been", "being", "does", "did", "doing",
+        "can", "could", "should", "would", "will", "shall", "may", "might",
+        "about", "above", "below", "over", "under", "between", "through",
+        "exact", "penalty", "amount", "imposed", "say", "said", "says",
+    }
+    words = re.findall(r"\w+", question.lower())
+    keywords = [w for w in words if len(w) >= 4 and w not in stopwords]
+    if not keywords:
+        return True
+    for kw in keywords:
+        if kw in title:
+            return True
+    return False
+
+
 def _apply_web_fallback(question: str) -> tuple:
     web_chunks = web_search.search_web(question)
     if not web_chunks:
         print("[fallback] Web search returned no trusted sources. Refusing honestly.")
         return [], False, "AE-Dubai"
-    
-    for c in web_chunks:
+
+    relevant_chunks = [c for c in web_chunks if _web_source_is_relevant(c, question)]
+    dropped = len(web_chunks) - len(relevant_chunks)
+    if dropped:
+        print(f"[fallback] Dropped {dropped} irrelevant web source(s) out of {len(web_chunks)}.")
+    if not relevant_chunks:
+        print("[fallback] No relevant web sources survived filtering. Refusing honestly.")
+        return [], False, "AE-Dubai"
+
+    # === CHANGED 2026-12-09: authority-tier ranking ===
+    primary = [c for c in relevant_chunks if c.get("authority_tier") == "primary"]
+    press = [c for c in relevant_chunks if c.get("authority_tier") == "press"]
+    general = [c for c in relevant_chunks if c.get("authority_tier") == "general"]
+    ranked = primary + press + general
+
+    for c in ranked:
         if c.get("grounding") != "strong":
             c["grounding"] = "strong"
-            
-    return web_chunks, True, "Web"
+
+    return ranked, True, "Web"
+    # === END CHANGED ===
+
 
 class SaveFactsRequest(BaseModel):
     session_id: str
@@ -105,18 +185,18 @@ def chat(req: ChatRequest):
     search_query = llm.rewrite_query(req.question, req.jurisdiction)
     if not search_query.strip():
         search_query = req.question
-        
+
     chunks = retrieval.retrieve_chunks(
         search_query, req.jurisdiction, raw_question=req.question
     )
-    
-    should_fallback, reason = _needs_web_fallback(req.question, chunks)
+
+    should_fallback, reason = _needs_web_fallback(req.question, chunks, req.jurisdiction)
     active_jurisdiction = req.jurisdiction
-    
+
     if should_fallback:
         print(f"[fallback:pre] {reason}. Triggering web search.")
         chunks, ok, active_jurisdiction = _apply_web_fallback(req.question)
-        
+
     if not chunks:
         refusal = (
             "No authoritative source found for this question. This tool is scoped "
@@ -132,7 +212,6 @@ def chat(req: ChatRequest):
         )
 
     try:
-        # FIX (2026-12-02): Pass active_jurisdiction (which may be "Web")
         answer = llm.generate_answer(req.question, chunks, req.history, active_jurisdiction)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"LLM provider error: {str(e)}")
@@ -156,7 +235,7 @@ def chat(req: ChatRequest):
         )
         for c in chunks
     ]
-    
+
     return ChatResponse(
         answer=answer,
         sources=sources,
@@ -172,19 +251,18 @@ def chat_stream(req: ChatRequest):
     search_query = llm.rewrite_query(req.question, req.jurisdiction)
     if not search_query.strip():
         search_query = req.question
-        
+
     chunks = retrieval.retrieve_chunks(
         search_query, req.jurisdiction, raw_question=req.question
     )
-    
-    should_fallback, reason = _needs_web_fallback(req.question, chunks)
+
+    should_fallback, reason = _needs_web_fallback(req.question, chunks, req.jurisdiction)
     active_jurisdiction = req.jurisdiction
-    
+
     if should_fallback:
         print(f"[fallback:pre] {reason}. Triggering web search.")
         chunks, ok, active_jurisdiction = _apply_web_fallback(req.question)
 
-    # FIX (2026-12-02): Pass active_jurisdiction (which may be "Web")
     return StreamingResponse(
         llm.stream_answer(req.question, chunks, req.history, active_jurisdiction),
         media_type="text/event-stream",
@@ -206,21 +284,21 @@ def debug_search(q: str, jurisdiction: str = "AE-Dubai"):
         search_query = llm.rewrite_query(q, jurisdiction)
         if not search_query.strip():
             search_query = q
-            
+
         chunks = retrieval.retrieve_chunks(
             search_query, jurisdiction, raw_question=q
         )
-        
-        should_fallback, reason = _needs_web_fallback(q, chunks)
+
+        should_fallback, reason = _needs_web_fallback(q, chunks, jurisdiction)
         internal_chunks = chunks
-        
+
         if should_fallback:
             print(f"[debug-search fallback] {reason}. Triggering web search.")
             chunks, _, _ = _apply_web_fallback(q)
-            
+
         best_dist = min((c.get("distance", 99) for c in internal_chunks), default=None)
         would_refuse = (len(chunks) == 0)
-        
+
         return {
             "original_query": q,
             "rewritten_query": search_query,
