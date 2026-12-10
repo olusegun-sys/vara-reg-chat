@@ -10,6 +10,7 @@ import cohere
 from rank_bm25 import BM25Okapi
 
 from app import config
+from app.services import embedding_cache
 
 # Initialize Cohere client
 co = cohere.Client(api_key=config.COHERE_API_KEY)
@@ -45,8 +46,6 @@ def _load_index_and_metadata() -> tuple:
     return _INDEX, _METADATA
 
 
-# All known document titles, used by _fetch_named_rulebook_chunks.
-# Built from config.JURISDICTIONS at import time.
 _ALL_DOCUMENT_TITLES = [
     doc["title"]
     for jurisdiction in config.JURISDICTIONS.values()
@@ -54,7 +53,6 @@ _ALL_DOCUMENT_TITLES = [
 ]
 
 
-# --- Confidence threshold ---------------------------------------------------
 LOW_CONFIDENCE_DISTANCE = 1.15
 
 
@@ -171,7 +169,6 @@ def _attach_grounding(
     return chunks
 
 
-# --- VARA "Part" Mapping ---------------------------------------------------
 _VARA_PART_MAPPING = {
     "Exchange Services Rulebook": [
         {"start": 1, "end": 20, "section": "Part 1 (General)"},
@@ -223,31 +220,56 @@ def _extract_keywords(text: str) -> str:
 def _search_faiss(query: str, jurisdiction: str, top_k: int) -> List[Dict[str, Any]]:
     index, metadata = _load_index_and_metadata()
 
-    max_retries = 3
-    backoff_schedule = [5, 15, 30]
-    response = None
-    for attempt in range(max_retries + 1):
-        try:
-            response = co.embed(
-                texts=[query],
-                model="embed-english-v3.0",
-                input_type="search_query",
-                request_options={"timeout_in_seconds": 15.0}
-            )
-            break
-        except Exception as e:
-            if attempt < max_retries:
-                wait = backoff_schedule[attempt]
-                print(f"[retrieval] Cohere embed failed (attempt {attempt+1}/{max_retries+1}): {e}. Retrying in {wait}s...")
-                time.sleep(wait)
-            else:
-                print(f"[retrieval] Cohere embed failed after {max_retries+1} attempts. Raising.")
-                raise RuntimeError(
-                    "The embedding service (Cohere) is temporarily unreachable. "
-                    "Please try again in 60 seconds. If this persists, check your internet connection."
-                ) from e
+    # === CHANGED 2026-12-10: shape-safe cache read ===
+    # The cache stores response.embeddings[0], a flat list of 1536 floats.
+    # np.array of a flat list gives shape (1536,) — 1-D — but FAISS and the
+    # dimension check below both require 2-D (1, 1536). The .reshape(1, -1)
+    # normalizes both possible cache shapes (1-D or already 2-D) to 2-D.
+    # Prior version crashed with "tuple index out of range" on every cache hit.
+    #
+    # On a miss, query_vec stays None and we fall through to the co.embed call.
+    query_vec = None
+    if config.EMBEDDING_CACHE_ENABLED:
+        cached = embedding_cache.get(query, jurisdiction, "search_query")
+        if cached is not None:
+            query_vec = np.array(cached, dtype="float32").reshape(1, -1)
+    # === END CHANGED ===
 
-    query_vec = np.array(response.embeddings, dtype="float32")
+    if query_vec is None:
+        max_retries = 3
+        backoff_schedule = [5, 15, 30]
+        response = None
+        for attempt in range(max_retries + 1):
+            try:
+                response = co.embed(
+                    texts=[query],
+                    model="embed-english-v3.0",
+                    input_type="search_query",
+                    request_options={"timeout_in_seconds": 15.0}
+                )
+                break
+            except Exception as e:
+                if attempt < max_retries:
+                    wait = backoff_schedule[attempt]
+                    print(f"[retrieval] Cohere embed failed (attempt {attempt+1}/{max_retries+1}): {e}. Retrying in {wait}s...")
+                    time.sleep(wait)
+                else:
+                    print(f"[retrieval] Cohere embed failed after {max_retries+1} attempts. Raising.")
+                    raise RuntimeError(
+                        "The embedding service (Cohere) is temporarily unreachable. "
+                        "Please try again in 60 seconds. If this persists, check your internet connection."
+                    ) from e
+
+        # Defensive .reshape(1, -1) on the fresh path too — matches the cache path.
+        # response.embeddings is [[...1536 floats...]] so np.array is already (1, 1536)
+        # and .reshape(1, -1) is a no-op, but the symmetry makes the contract explicit:
+        # query_vec is ALWAYS 2-D (1, embedding_dim).
+        query_vec = np.array(response.embeddings, dtype="float32").reshape(1, -1)
+
+        # Write-back to cache. Stores the inner list (response.embeddings[0]),
+        # which is what the read path expects to reshape.
+        if config.EMBEDDING_CACHE_ENABLED:
+            embedding_cache.set(query, jurisdiction, "search_query", response.embeddings[0])
 
     if query_vec.shape[1] != index.d:
         raise ValueError(f"Embedding dimension mismatch: index={index.d}, query={query_vec.shape[1]}")
@@ -323,11 +345,6 @@ def _reciprocal_rank_fusion(list1: List[Dict[str, Any]], list2: List[Dict[str, A
     return [chunk_map[idx] for idx in sorted_indices]
 
 
-# CHANGED 2026-12-05: fetch chunks EVENLY from each named rulebook.
-# The old version took the first top_k*2 chunks that matched ANY named
-# rulebook — which meant the first rulebook in the metadata order filled
-# the quota. This version fetches chunks_per_doc from each named rulebook,
-# so every named rulebook is represented in the final set.
 def _fetch_named_rulebook_chunks(
     raw_question: str,
     jurisdiction: str,
@@ -338,32 +355,16 @@ def _fetch_named_rulebook_chunks(
 
     question_lower = raw_question.lower()
 
-    # === CHANGED 2026-12-06 ===
-    # BUG FIXED: "Compliance and Risk Management Rulebook" was never matched
-    # when the user said "the Compliance Rulebook" (or similar short forms),
-    # because the exact-substring check required the full canonical title.
-    # Result: only Company Rulebook chunks were injected, and the round-robin
-    # had nothing to interleave — DOCS came out as 3x Company, no Compliance.
-    #
-    # FIX: for each canonical title, ALSO test a "short name" — everything
-    # before the first " and " — joined with " Rulebook" if the short name
-    # doesn't already end in "rulebook". So:
-    #   "Compliance and Risk Management Rulebook" -> "compliance rulebook"
-    #   "Company Rulebook"                       -> "company rulebook"   (no " and ", unchanged)
-    #   "Custody Services Rulebook"              -> "custody services rulebook" (unchanged)
-    # Match if EITHER the short name OR the full title appears in the question.
-    # Confidence: HIGH.
     named_docs = []
     for doc_title in _ALL_DOCUMENT_TITLES:
-        title_lower = doc_title.lower()                              # full canonical title, lowercased for substring test
-        short_lower = title_lower.split(" and ")[0].strip()           # strip the "and ..." qualifier — e.g. "compliance and risk management rulebook" -> "compliance"
-        if short_lower and "rulebook" in title_lower:                # only apply short-form matching to titles that contain "rulebook" — laws and guidance stay exact-match
-            candidate = short_lower + " rulebook" if not short_lower.endswith("rulebook") else short_lower  # build "compliance rulebook" when "rulebook" was after the "and"
-            if candidate in question_lower or title_lower in question_lower:  # match EITHER the short form OR the full title
-                named_docs.append(doc_title)                          # record this canonical title as named
-        elif title_lower in question_lower:                          # non-rulebook titles (laws, guidance) — exact match only
-            named_docs.append(doc_title)                             # record this canonical title as named
-    # === END CHANGED ===
+        title_lower = doc_title.lower()
+        short_lower = title_lower.split(" and ")[0].strip()
+        if short_lower and "rulebook" in title_lower:
+            candidate = short_lower + " rulebook" if not short_lower.endswith("rulebook") else short_lower
+            if candidate in question_lower or title_lower in question_lower:
+                named_docs.append(doc_title)
+        elif title_lower in question_lower:
+            named_docs.append(doc_title)
 
     if not named_docs:
         return []
@@ -417,33 +418,27 @@ def retrieve_chunks(
         chunks = []
 
     if is_low_confidence(faiss_chunks):
-        print(f"[retrieval] Low FAISS confidence (dist: {_best_distance(faiss_chunks):.2f}). Attempting broader keyword search...")
-        broader_query = _extract_keywords(question)
+        best_dist = _best_distance(faiss_chunks)
+        if best_dist > 1.5:
+            print(f"[retrieval] Skipping broader search: initial distance {best_dist:.2f} is hopeless (>1.5).")
+        else:
+            print(f"[retrieval] Low FAISS confidence (dist: {best_dist:.2f}). Attempting broader keyword search...")
+            broader_query = _extract_keywords(question)
+            if broader_query:
+                broader_faiss = _search_faiss(broader_query, jurisdiction, top_k)
+                broader_bm25 = _search_bm25(broader_query, jurisdiction, top_k)
+                if broader_faiss and _best_distance(broader_faiss) < best_dist:
+                    print(f"[retrieval] Broader search improved confidence (new dist: {_best_distance(broader_faiss):.2f}). Using broader results.")
+                    chunks = _reciprocal_rank_fusion(broader_faiss, broader_bm25)
 
-        if broader_query:
-            broader_faiss = _search_faiss(broader_query, jurisdiction, top_k)
-            broader_bm25 = _search_bm25(broader_query, jurisdiction, top_k)
-
-            if broader_faiss and _best_distance(broader_faiss) < _best_distance(faiss_chunks):
-                print(f"[retrieval] Broader search improved confidence (new dist: {_best_distance(broader_faiss):.2f}). Using broader results.")
-                chunks = _reciprocal_rank_fusion(broader_faiss, broader_bm25)
-
-    # CHANGED 2026-12-05: if the question names a specific rulebook, fetch its
-    # chunks directly and interleave them with the semantic results.
-    # Round-robin interleave (one chunk per named rulebook, repeating) ensures
-    # every named rulebook is represented in the final top-k. The old version
-    # prepended all of the first rulebook's chunks, which the trim then kept,
-    # crowding out the other named rulebook.
     named_chunks = _fetch_named_rulebook_chunks(raw_question, jurisdiction, top_k)
     if named_chunks:
-        # Group by document, then round-robin.
         by_doc: Dict[str, List[Dict[str, Any]]] = {}
         for c in named_chunks:
             by_doc.setdefault(c.get("document", ""), []).append(c)
 
         existing_ids = {c["id"] for c in chunks}
         interleaved: List[Dict[str, Any]] = []
-        # Round-robin: one from each doc per loop, until every doc is empty.
         while any(by_doc.values()):
             for doc_title, doc_chunks in by_doc.items():
                 if doc_chunks:
@@ -484,7 +479,7 @@ if __name__ == "__main__":
     ]
 
     print("=== Grounding test harness (full pipeline, mirrors live) ===")
-    print("(Cost: 7 Cohere calls + 7 Groq calls for the rewriter. ~2k Groq tokens.)")
+    print("(Cost: 7 Cohere calls [first run] / 0 [cached] + 7 Groq calls for the rewriter. ~2k Groq tokens.)")
     print()
 
     passed = 0
