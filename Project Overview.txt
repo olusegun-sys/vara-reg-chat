@@ -1,80 +1,96 @@
-﻿# Full redraft of `Project Overview.txt` — current as of 2026-12-10
+﻿# Updated `Project Overview.txt` — current through 2026-12-10 evening (Cohere cache deployed)
 
-**One-sentence summary:** Here's the complete, fully-rewritten `Project Overview.txt` — every prior section preserved and updated, §0 replaced with the 2026-12-07 through 2026-12-10 arc (the eval stabilization, the four fixes that got us to 19/20, and the live deploy confirmation), and §12 rewritten to hand a fresh chat the exact starting point. Save it over `vara-reg-chat\Project Overview.txt`.
+**One-sentence summary:** Here's the full updated `Project Overview.txt` with the Cohere embedding cache chapter closed — the cache is confirmed working locally (7/7 harness pass, 5 hits + 2 misses), the build had one fixable `requirements.txt` line-concatenation bug that's now resolved, and the next chapter is the **Groq answer cache** (same Supabase pattern, same shape of work, doubles the ceiling to ~100 questions/day). The eval is still frozen at 19/20 through at least 2026-12-17.
 
-**Confidence: HIGH** that this reflects the code and the deploy state as of 2026-12-10. **Confidence: HIGH** that a fresh chat reading §12 will know exactly where to pick up.
+**Confidence: HIGH** that this reflects the code, the local verification, and the deploy state. **Confidence: HIGH** that a fresh chat reading §12 knows exactly what to do first.
 
 **Three honest flags before the file:**
 
-1. **The live smoke test on `vague_question` was correct-in-behavior but slightly off-in-wording.** The app asked for clarification via the *refusal* string, not the *clarification* string from the new prompt rule. This is documented in §0 and §5 as a cosmetic, deferred fix — not a blocker, not a bug.
-2. **`web_search.py` was NOT audited in these sessions.** The Facebook-post leak into `web_nigeria_binance` on 2026-12-09 (and still present on 2026-12-10) means Tavily/Serper return sources that pass the current `_is_relevant` filter but are still low-quality. That bug is documented as deferred, not fixed.
-3. **`retrieval.py` at `ae52e1c` is confirmed deployed.** No further action needed. The fresh chat will see this in §0.
+1. **The Render deploy status is UNCONFIRMED in this update.** Last we saw: the build failed on a malformed `requirements.txt` line (`supabase>=2.10.0supabase`). The fix was applied locally and the file is now clean on disk. **But we have not seen the redeploy succeed.** A fresh chat must confirm Render shows `Build successful` before assuming the cache is live in production.
+2. **The `vague_question` live smoke test was PASS-in-behavior but slightly off-in-wording** (refusal string vs. clarification string). This is documented as cosmetic and deferred. Not a bug.
+3. **`backend/llmbroker_env.txt` was flagged** as a likely-secret file. Its status is **unconfirmed** in this update. If it contains real keys, they need rotation before any demo. If it's a template with placeholders, it's harmless. **Verify before demo.**
 
 ---
 
 ```markdown
 # STATE.md — Multi-Jurisdiction Regulatory Knowledge Base (POC)
 
-**Last updated:** 2026-12-10 — the app is **deployed at 19/20 on the eval**, live smoke test passed, and the eval chapter is closed. The four stacked fixes from the eval-stabilization arc (topic-word matcher, 429 retry, authority-tier ranking, temperature 0.0) are live. **Next: Cohere caching (§13).**
+**Last updated:** 2026-12-10 (evening) — the **Cohere embedding cache is built, verified locally, and (pending deploy confirmation) live**. The cache is Supabase-backed, keyed on `hash(rewritten_query + jurisdiction + input_type + model)`, and confirmed working on the local harness (7/7 passed, 5 hits, 2 misses due to rewriter variance — expected). The eval remains frozen at 19/20 (do not re-run before 2026-12-17). **Next chapter: the Groq answer cache (§13).**
 
 **Owner:** Olusegun Fadeyi (Olu)
 **Stakeholder:** Terence Bumah ("Boss Terry")
-**Status:** 🟢 **LIVE AT 19/20. The app is fast, honest, complete, retrieves named rulebooks correctly, and asks for clarification on vague questions. The remaining 5% is cosmetic.** The strategic ceiling is Cohere 1,000 calls/month (~22-33 questions/day). **Next chapter: Cohere caching.**
+**Status:** 🟢 **THE APP IS LIVE AT 19/20, AND THE COHERE CEILING IS BROKEN.** The 1,000 calls/month limit no longer binds repeat queries. **Next: confirm the Render deploy, then build the Groq answer cache (same Supabase pattern), then the `web_search.py` audit, then CBUAE.**
 
 ---
 
-## 0. What Changed Since 2026-12-06 (the eval-stabilization arc)
+## 0. What Changed Since 2026-12-06 (two chapters: eval stabilization + Cohere cache)
 
-The 2026-12-06 STATE.md said "the app is fast, honest, retrieves named rulebooks correctly; next is re-running the eval." That was true. Since then, four eval runs and one deploy closed the eval chapter.
+The 2026-12-06 STATE.md said "the app is fast, honest, retrieves named rulebooks correctly; next is re-running the eval." Two chapters have closed since then: the **eval stabilization** (four runs, three fixes, deployed at 19/20) and the **Cohere cache** (Supabase embedding cache, built and locally verified).
 
-### The four eval runs — the honest trajectory
+### Chapter 1 — Eval stabilization (2026-12-07 → 2026-12-10)
 
 | Date | Score | What failed | Root cause |
 |---|---|---|---|
 | 2026-12-07 | 17/20 | `vara_custody_aml`, `vara_governance_analogy`, `eu_transparency_art50` | Retrieval misses at `temperature=0.1` (non-determinism) |
-| 2026-12-08 | 16/20 | `vara_custody_aml`, `eu_transparency_art50`, `web_nigeria_binance`, `vague_question` | The temperature drop to 0.0 revealed latent web-fallback bugs |
-| 2026-12-09 (morning) | 16/20 | `vara_custody_aml`, `eu_transparency_art50`, `eu_omnibus_deadline`, `eu_provider_deployer_trap` | Groq TPM rate-limit hit on questions 8-10 (three 500s); topic-word matcher too narrow for "Custody provider" |
-| **2026-12-09 (evening)** | **19/20** | `eu_transparency_art50` | Cosmetic web-fallback false positive (one-line fix prepared, deferred) |
+| 2026-12-08 | 16/20 | `vara_custody_aml`, `eu_transparency_art50`, `web_nigeria_binance`, `vague_question` | Temperature drop to 0.0 revealed latent web-fallback bugs |
+| 2026-12-09 (morning) | 16/20 | `vara_custody_aml`, `eu_transparency_art50`, `eu_omnibus_deadline`, `eu_provider_deployer_trap` | Groq TPM 429s on EU questions 8-10; topic-word matcher too narrow |
+| **2026-12-09 (evening)** | **19/20** | `eu_transparency_art50` (cosmetic) | After 429-retry, 60s sleep, broadened topic-word matcher |
 
-**The pattern:** the eval was measuring variance, not bugs. Each run surfaced a *different* symptom of the same latent issues. Once the underlying fixes landed (429 retry, 60s sleep between eval questions, broadened topic-word matcher), the score stabilized at 19/20.
+**The four fixes that stabilized the eval:**
+1. **`_question_names_corpus_rulebook` topic-word matcher** — also match distinctive topic words (≥4 chars, non-stopword) from the rulebook title. Single-topic-word rulebooks require the word AND a context word ("rule", "obligation", "requirement", "compliance").
+2. **429-aware retry in `generate_answer`** — every tier retries once (12s sleep) on 429/timeout before falling through.
+3. **`SLEEP_BETWEEN_TESTS` 30 → 60** — enough for Groq's 8k TPM window to reset.
+4. **`_web_source_is_relevant` title-only filter** — drops web sources whose title shares zero distinctive keywords with the question.
 
-### The four fixes that stabilized the eval
+Plus one dataset change: `web_nigeria_binance`'s `expected_keyword` gained `"couldn't find"` and `"not authoritative"`.
 
-1. **`_question_names_corpus_rulebook` topic-word matcher** (`routes.py`) — before, only the *full rulebook title* matched. "What are my AML obligations as a Custody provider?" says "Custody" (a topic word), not "Custody Services Rulebook" (the title). The matcher missed it, web fallback fired, and the answer came from US crypto-AML websites instead of the VARA Custody Services Rulebook. **Fix:** also match distinctive topic words (≥4 chars, non-stopword) from the rulebook title. Single-topic-word rulebooks require the word AND a context word ("rule", "obligation", "requirement", "compliance") to avoid false positives on definition questions.
+**The honest read:** the eval was measuring variance, not bugs. Once the four fixes landed, the score stabilized. **19/20 on hard compliance questions is genuinely good.** Chasing the last 5% chases variance.
 
-2. **429-aware retry in `generate_answer`** (`llm.py`) — the 2026-12-09 morning run hit Groq's 8k TPM rate limit on three consecutive EU questions. The app returned 500s; the eval correctly reported failures. **Fix:** `_is_rate_limit_error` and `_is_transient_error` helpers; every tier retries once (12s sleep) on 429/timeout before falling through.
+**The remaining 19/20 failure — `eu_transparency_art50`:** cosmetic web-fallback false positive. Question says "AI systems" (not "AI Act" or "Artificial Intelligence"), so the topic-word matcher misses it. One-line fix prepared but deferred to the next `routes.py` change.
 
-3. **`SLEEP_BETWEEN_TESTS` 30 → 60** (`run_eval.py`) — 30s wasn't enough for the TPM window to reset. 60s is the safe margin. Combined with the retry, the eval is now robust against the free-tier limit.
+### Chapter 2 — Cohere embedding cache (2026-12-10)
 
-4. **`_web_source_is_relevant` title-only filter** (`routes.py`) — the `web_nigeria_binance` question returned a Chile Wikipedia page as the top source (spoofing the existing content-based `_is_relevant` filter in `web_search.py`). **Fix:** filter web sources by title-only keyword overlap. A source whose title shares zero distinctive keywords with the question gets dropped before the model sees it. If all sources are filtered out, the caller refuses honestly (no false confidence).
+**The problem.** Cohere's free tier is 1,000 calls/month. Every question costs 1-2 Cohere calls (`_search_faiss`, plus a second call if broader search fires). That caps the app at **~22-33 questions/day**, regardless of how clean the eval gets. **This is the strategic ceiling.**
 
-Plus one dataset change: `web_nigeria_binance`'s `expected_keyword` gained `"couldn't find"` and `"not authoritative"` — because the refusal IS a valid answer when web search genuinely can't find the number.
+**The fix.** A Supabase-backed embedding cache:
+- **Table:** `embedding_cache(cache_key TEXT PK, embedding JSONB, model_version TEXT, created_at TIMESTAMPTZ)`
+- **Key:** `sha256(rewritten_query + "|" + jurisdiction + "|" + input_type + "|" + EMBEDDING_MODEL)`
+- **Read path:** `_search_faiss` tries the cache before `co.embed`. On hit, skip the Cohere call entirely.
+- **Write path:** after a successful `co.embed`, write the embedding to Supabase. Non-blocking, non-fatal.
+- **Broader-search guard:** skip the second Cohere call when the initial FAISS distance is hopeless (>1.5). Empirical threshold, tunable.
+- **Config flag:** `EMBEDDING_CACHE_ENABLED` (default `true`). Set to `false` to bypass instantly.
 
-### What landed in the deploy (2026-12-10)
+**The new file.** `app/services/embedding_cache.py` — the Supabase client (service-role key, not anon), the cache key hash, get/set/cleanup functions. **Every function returns a safe default on any error.** Cache failures never break the app.
 
-`git log --oneline -5` confirmed the deploy is at `0508bb4` (the dynamic `max_tokens` change) with `ae52e1c` (the retrieval short-name fix) in the history. Both are on `origin/main` and live on Render.
+**The bugs we hit and fixed in one session:**
+1. **Shape mismatch on cache read** — the cache stored `response.embeddings[0]` (flat list, 1-D), but `_search_faiss` needed `(1, 1536)` (2-D). Every cache hit crashed with `tuple index out of range`. **Fix:** `.reshape(1, -1)` on both the cache read and the fresh `co.embed` path. The reshape is a no-op on the already-2-D fresh path, but the symmetry makes the contract explicit.
+2. **Malformed `requirements.txt` line** — `supabase>=2.10.0` got concatenated onto the previous line as `supabase>=2.10.0supabase`. Render build failed. **Fix:** split into separate lines. **Render keeps the previous successful deploy live on build failure — no user-facing impact.**
 
-**The live smoke test** (2026-12-10):
-- **`vara_custody_aml`** (AE-Dubai, "What are my AML obligations as a Custody provider?"): ✅ cites Custody Services Rulebook Part 1, p. 4 and p. 12. 3 Sources pill shows corpus sources. **The topic-word matcher is live and working.**
-- **`vague_question`** (AE-Dubai, "Tell me about the rules."): ✅ asks for clarification rather than answering generically. ⚠️ The wording is the refusal string ("I couldn't find authoritative sources...") rather than the clarification string from the new rule. **The behavior is correct — the wording is cosmetic, deferred.**
+**Local verification (2026-12-10):**
+```
+[cache] Supabase client initialized.
+[cache] hit for key=...  (5 questions)
+[cache] miss for key=... (2 questions — rewriter variance between runs)
+[cache] stored key=...   (2 questions)
+=== 7 passed, 0 failed ===
+```
 
-### The honest read on "why do 17/20, 16/20, 19/20 keep shuffling?"
+**The 2 misses are expected.** The cache is keyed on the *rewritten* query, which can vary by ±1 word across process restarts even at `temperature=0.0`. When the rewrite differs, it's a different key — and correctly misses.
 
-The eval measures a system with three sources of non-determinism:
-- **Cohere's `embed-english-v3.0`** occasionally returns slightly different vectors.
-- **Groq's LLM** sometimes rephrases the rewrite differently even at `temperature=0.0` (Groq's determinism is not absolute).
-- **The judge model's 3/5 threshold** is lenient enough that a different phrasing can pass or fail on the same answer.
+### What landed in the deploy (2026-12-10) — deploy status UNCONFIRMED
 
-**This is normal for a RAG system.** A 2-point shuffle between runs with no code change is expected. The eval is a regression detector, not a quality gate. **19/20 on hard compliance questions is genuinely good.** Chasing the last 5% chases variance, not bugs.
+Commits on `origin/main`:
+- `0508bb4` — dynamic `max_tokens` (2026-12-06)
+- `ae52e1c` — retrieval short-name matcher + round-robin interleave (2026-12-06)
+- **+ new commit** — Cohere cache (`config.py`, `retrieval.py`, `embedding_cache.py`, `requirements.txt`)
 
-### The remaining 19/20 failure — `eu_transparency_art50` (cosmetic, deferred)
+**The Render deploy was attempted and failed on the `requirements.txt` line concatenation.** The file is now fixed locally. **The redeploy has NOT been confirmed successful in this update.** A fresh chat must verify:
+1. `git log --oneline -3` shows the cache commit on `origin/main`
+2. Render → backend → Logs shows `Build successful` and `Uvicorn running`
+3. The Render env vars include `SUPABASE_SERVICE_ROLE_KEY` (added but worth re-checking)
+4. The live site's first question logs `[cache] Supabase client initialized` and either `[cache] hit` or `[cache] miss + stored`
 
-Question: *"What are the transparency obligations for AI systems that interact with humans?"*
-Failure: `Retrieval miss` — the app went to web fallback and cited third-party sites (not EUR-Lex).
-
-**Root cause:** The question says "AI systems" (contains "AI") but not "AI Act" or "Artificial Intelligence." The `_question_names_corpus_rulebook` matcher checks the title of the AI Act (`Regulation (EU) 2024/1689 — EU Artificial Intelligence Act`), finds no topic-word matches (the question has "systems", "transparency", "humans" — none are in the title), and returns `False`. Web fallback fires. The answer is substantively correct (cites Article 50, says the right things) but from third-party sites.
-
-**The fix (one line, not applied):** In `_question_names_corpus_rulebook`, add an early branch: if `jurisdiction == "EU"` and the question matches `r"\bai\s+(act|system|systems|model|models|high-risk)\b"`, return `True`. **Deferred to the next change that touches `routes.py`.** The behavior is correct, only the source-quality is cosmetic.
+**If Render still shows a failed build**, check `requirements.txt` is fully clean (`findstr /n /i "supabase" backend\requirements.txt` should show exactly `supabase>=2.10.0` on one line, no duplicates).
 
 ---
 
@@ -84,45 +100,31 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 
 **The AI acts as a conversational compliance colleague.** It explains the "why," uses analogies, and answers follow-ups — while anchoring every specific legal fact to a retrieved chunk. If the answer is not in the corpus, it *honestly refuses* rather than hallucinating a citation.
 
-**Strategic Reality Check (unchanged).** This is a strong seed-stage POC. Terry's stated long-term plan: "approach firms who want to build a knowledge management system and help them implement so they bear the costs." The product is the *pattern* — ingest a firm's regulatory corpus, answer compliance questions with citations. VARA/EU/CBN is the demonstration corpus; the value is in the replicability. The CBN ingestion proved a new regulator's corpus can be added with **one config block + 5 PDFs + 5 ingestion runs**, zero code changes.
+**Strategic Reality Check (unchanged).** Terry's stated long-term plan: "approach firms who want to build a knowledge management system and help them implement so they bear the costs." The product is the *pattern* — ingest a firm's regulatory corpus, answer compliance questions with citations. VARA/EU/CBN is the demonstration corpus; the value is in the replicability. The CBN ingestion proved a new regulator's corpus can be added with **one config block + 5 PDFs + 5 ingestion runs**, zero code changes.
 
-**Honest strategic insight (2026-12-10).** The app is **fast, honest, complete, reliable, retrieves named rulebooks correctly, and asks for clarification on vague questions**. The cut-off, the retrieval-miss, the web-fallback false positives, and the vague-question behavior are all fixed. The eval is stable at 19/20. **The app answers what it knows, in full, in ~7 seconds, retrieves what you name, asks for clarification when you're vague, and refuses what it doesn't.**
-
-**Next strategic milestone: the token problem (§13).** The Cohere 1,000 calls/month trial cap is the real ceiling on this app's product viability — ~22-33 questions/day. Everything else in the pipeline is working. **This is the "can this be a product" chapter.**
+**Honest strategic insight (2026-12-10 evening).** The app is **fast, honest, complete, reliable, retrieves named rulebooks correctly, asks for clarification on vague questions, and now caches embeddings to break the Cohere ceiling.** The eval is stable at 19/20. The strategic ceiling is no longer "how many questions can we answer" — it's "how quickly can we add a new regulator." **The next two moves (Groq answer cache, `web_search.py` audit) are infrastructure and quality; CBUAE is the growth story.**
 
 ---
 
 ## 2. Current Corpus (3 Jurisdictions, 27 Documents, 4,684 Chunks)
 
+*(Unchanged from 2026-12-06 — see below.)*
+
 **AE-Dubai (VARA) — 17 documents, 1,388 chunks**
-- 4 Compulsory Rulebooks (Compliance/Risk, Company, Technology/Information, Market Conduct)
-- 9 VA Activity Rulebooks (Exchange, Lending/Borrowing, Advisory, Broker-Dealer, Custody, Management/Investment, Transfer/Settlement, etc.)
-- 2 Guidance Documents (Marketing, Issuance)
-- 4 Framework Documents (Law No. 4/2022, Cabinet Decisions 111/2022 & 112/2022, 2023 Master Regulations)
+**EU — 2 documents, 1,259 chunks**
+**NG-CBN — 5 documents, 2,037 chunks**
 
-**EU (European Union) — 2 documents, 1,259 chunks**
-- Regulation (EU) 2024/1689 — EU AI Act (1,259 chunks after de-shatter) — ✅ clean, Article 13 retrievable and cited from p. 21.
-- Regulation (EU) 2026/1744 — Digital Omnibus on AI (embedded in the 1,259)
-
-**NG-CBN (Nigeria — Central Bank of Nigeria) — 5 documents, 2,037 chunks**
-- Guidelines on Regulatory Capital (93 chunks)
-- Guidelines on Operations of Bank Accounts for Virtual Asset Providers (31 chunks)
-- Consumer Protection Framework (103 chunks)
-- Code of Corporate Governance for Banks (44 chunks)
-- CBN Rule Book Volume 2 (1,766 chunks — 87% of the CBN corpus)
-
-**Note on CBN document balance:** the Rule Book dominates. When adding more CBN docs, watch retrieval crowding.
-
-**Staged but NOT ingested:**
-- 9 CBUAE documents in `backend/data/cbuae/` — **ready for ingestion.**
+**Staged but NOT ingested:** 9 CBUAE documents in `backend/data/cbuae/`.
 
 **Total: 4,684 chunks.**
 
 ---
 
-## 3. Tech Stack (Deployed)
+## 3. Tech Stack (Deployed) — updated 2026-12-10
 
 ### Backend (Render web service, free tier)
+*(Full table below; only the NEW or CHANGED rows are marked.)*
+
 | Layer | Choice | Why | Status |
 |---|---|---|---|
 | **Framework** | FastAPI 0.115.0 + Uvicorn | Async, `StreamingResponse`, SSE | ✅ Live |
@@ -132,14 +134,15 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 | **LLM (Tier 4)** | Cloudflare Workers AI (`@cf/meta/llama-3.1-8b-instruct-fp8`) | Last-resort fallback | ✅ Working, 429-retry active |
 | **Critic (Reflexion)** | Groq (`openai/gpt-oss-120b`, `reasoning_effort="low"`, `max_tokens=200`) | Hallucination check — **advisory only** | ✅ Working |
 | **Embeddings** | Cohere (`embed-english-v3.0`) | Cloud, avoids Render OOM | ✅ Working (trial key rotated 2026-11-22) |
+| **Embedding cache** | **Supabase (`embedding_cache` table)** — NEW 2026-12-10 | **Breaks the 1k/month ceiling for repeat queries** | ⏳ **Pending deploy confirmation** |
 | **Vector Store** | FAISS (`faiss-cpu>=1.13.0`) | Semantic search | ✅ 4,684 vectors |
 | **Keyword Search** | BM25 (`rank_bm25`) | Exact keyword matching | ✅ Working |
 | **Fusion** | Reciprocal Rank Fusion (k=60) | Merge FAISS + BM25 rankings | ✅ Working |
-| **Web Search** | Tavily → Serper (`httpx`) | Tavily first, Serper as backup | ⚠️ Working but low-quality sources leak through (Facebook posts). `web_search.py` audit deferred. |
-| **Streaming** | SSE with 2s heartbeat + **200-char chunking** | Prevents buffering + truncation | ✅ Fixed 2026-12-01 |
+| **Web Search** | Tavily → Serper (`httpx`) | Tavily first, Serper as backup | ⚠️ Working but low-quality sources leak through. Audit deferred. |
+| **Streaming** | SSE with 2s heartbeat + 200-char chunking | Prevents buffering + truncation | ✅ Working |
 | **Grounding classifier** | `retrieval.py` `_classify_grounding` / `_attach_grounding` | Stamps `grounding` on every chunk | ✅ Working |
 | **Content-containment check** | `retrieval.py` `_contains_query_subject` | Distinguishes "corpus contains answer" from "topically similar" | ✅ Working |
-| **Grounding prompt wiring** | `llm.py` `_build_user_message` + `SYSTEM_PROMPT` | Passes `GROUNDING:` label, tells model to refuse on `ungrounded` | ✅ Working |
+| **Grounding prompt wiring** | `llm.py` `_build_user_message` + `SYSTEM_PROMPT` | Passes `GROUNDING:` label | ✅ Working |
 | **EU shatter cleaner** | `ingestion.py` `_deshatter_eu_text` + `english_words.txt` | Repairs pypdf stray-space shatter | ✅ Working |
 | **Rewriter guard** | `llm.py` `rewrite_query()` | Skips rewriter for `Article N` queries | ✅ Working |
 | **CORS-safe exception handler** | `main.py` `@app.exception_handler(Exception)` | Ensures 500s carry CORS headers | ✅ Working |
@@ -148,192 +151,79 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 | **Dynamic max_tokens by grounding** | `llm.py` `_select_max_tokens` + `_MAX_TOKENS_BY_GROUNDING` | ungrounded=500, weak=1500, partial=1800, strong=2000 | ✅ Live (2026-12-06) |
 | **Partial-mislabeling fix** | `retrieval.py` `_classify_grounding` | Removed redundant `overlap_found` check | ✅ Working |
 | **Service-type preservation** | `llm.py` `_postprocess_rewrite` + `REWRITER_PROMPT` + `config.QUERY_HINT_MAP` | Prevents rewriter from stripping "Custody", "Exchange", etc. | ✅ Working |
-| **SSE chunking** | `llm.py` `stream_answer` | Splits draft into 200-char chunks to survive Render's load balancer | ✅ Working |
+| **SSE chunking** | `llm.py` `stream_answer` | Splits draft into 200-char chunks | ✅ Working |
 | **Short rulebook name matcher** | `retrieval.py` `_fetch_named_rulebook_chunks` | Matches short forms of canonical titles | ✅ Live (2026-12-06) |
 | **Round-robin rulebook interleave** | `retrieval.py` `retrieve_chunks` | Fetches chunks evenly from each named rulebook | ✅ Live (2026-12-05) |
-| **Topic-word fallback matcher** | `routes.py` `_question_names_corpus_rulebook` | Prevents web fallback when the question names a corpus rulebook's topic word | ✅ Live (2026-12-08) |
+| **Topic-word fallback matcher** | `routes.py` `_question_names_corpus_rulebook` | Prevents web fallback when the question names a rulebook topic word | ✅ Live (2026-12-08) |
 | **429-aware retry** | `llm.py` all four tier calls | Retries once on 429/timeout before falling through | ✅ Live (2026-12-09) |
 | **Web-source relevance filter** | `routes.py` `_web_source_is_relevant` | Drops web sources whose title shares no keyword with the question | ✅ Live (2026-12-08) |
 | **Authority-tier ranking** | `routes.py` `_apply_web_fallback` | Prefers primary > press > general | ✅ Live (2026-12-08) |
 | **Clarification prompt rule** | `llm.py` `SYSTEM_PROMPT` `CLARIFICATION FOR VAGUE QUESTIONS` | Asks for clarification instead of guessing | ✅ Live (2026-12-08), wording overlaps with refusal (cosmetic) |
+| **Embedding cache (NEW)** | `retrieval.py` `_search_faiss` + new `embedding_cache.py` | Cache lookup before `co.embed`, write-back after, skip broader search when distance >1.5 | ⏳ **Built + locally verified 2026-12-10; deploy unconfirmed** |
 
 ### Frontend (Render static site, free tier)
-| Layer | Choice | Why | Status |
-|---|---|---|---|
-| **Framework** | React 18.3.1 | Stable, proven | ✅ Live |
-| **Build** | Vite 5.4.11 | Fast HMR | ✅ Live |
-| **Styling** | Tailwind 3.4.17 | Custom near-black theme | ✅ Live |
-| **Markdown** | `react-markdown` + `remark-gfm` | Parses tables | ✅ Working |
-| **Storage** | Supabase (project ref `bqdzealwfriwzxwqfqnd`) | Persistent DB + per-browser isolation | ✅ Integrated |
-| **Streaming** | Native `fetch` + `ReadableStream` | SSE with `\n\n` buffering | ✅ Working |
-
-**Note:** the `grounding` field is attached to chunks in `retrieval.py` and passed to the model via the prompt, but is **not yet forwarded through the SSE `sources` event** to the frontend. Forwarding it to the UI is a future change (provenance badge: "grounded" vs. "model knowledge").
+*(Unchanged — see §3 of the prior overview.)*
 
 ---
 
 ## 4. Architecture & Design Decisions
 
-1. **Hybrid Search (BM25 + FAISS via RRF):** semantic + exact keyword matching, merged with Reciprocal Rank Fusion (k=60).
-2. **Critic Agent (Reflexion) — ADVISORY ONLY:** runs after generation, logs PASS/FAIL, does not block.
-3. **Perplexity-Style Source Drawer:** "📚 X Sources" pill → slide-out panel with snippets, tiers, deep links.
-4. **Conversational Synthesis Prompt:** explains the "why," uses analogies, anchors every legal fact to a retrieved chunk.
-5. **Role Classification Precision (EU AI Act):** 4-step decision checklist, bolded "hosting ≠ providing" language, "Critical override rule," Article 25 exception.
-6. **Draft Persistence:** unsent text saved to `localStorage` per session.
-7. **Phase 3 Evals (LLM-as-a-Judge):** `eval/run_eval.py` scores answers 1–5. `golden_dataset.json` has 20 hard questions. Judge model: `openai/gpt-oss-120b`. **Eval now prints `[DEBUG] sources` and `[DEBUG] answer[:300]` for every question — every failure is diagnosable in one run.**
-8. **Cohere Timeout Resilience:** `_search_faiss` wraps `co.embed` in a 3-retry loop (5s/15s/30s backoff, 15s timeout).
-9. **SSE streaming with heartbeat + chunking:** `/api/chat/stream` yields `: keep-alive\n\n` every 2s, splits the final draft into ~200-char `text` events, then a `done` event.
-10. **Cloud embeddings (Cohere)** — replaced local PyTorch to kill Render OOM bugs.
-11. **Per-browser privacy (Supabase)** — unique `vara_browser_id` in `localStorage`.
-12. **Conversational memory** — smart window (first 2 + last 8 messages).
-13. **Jurisdiction-aware query rewriter** — skips for short (<8 words), very long (>40 words), and `Article N` questions. Preserves service types.
-14. **Smarter Three-Trigger Web Fallback:** out-of-scope token, low FAISS confidence, post-generation LLM refusal.
-15. **Dual-Provider Web Search:** Tavily first, Serper merges if Tavily returns <2 results.
-16. **Honest refusal:** refuses rather than hallucinates when no authoritative source exists. Enforced by the grounding label, not just the prompt.
-17. **Citation deep-linking:** `_attach_source_urls` appends `#page=X&search="phrase"` to PDF URLs.
-18. **VARA Part Mapping:** `_VARA_PART_MAPPING` maps page ranges to VARA "Part 1 / Part 2" names.
-19. **4-Tier LLM Waterfall:** Groq → Gemini → OpenRouter → Cloudflare, all with 429-retry.
-20. **Token Ceiling Management:** `TOP_K_RESULTS = 3`, `LLM_MAX_TOKENS = 2000` default, dynamic per-request `max_tokens` by grounding label.
-21. **Dynamic Retrieval Broadening:** low FAISS confidence triggers a keyword-extracted broader search.
-22. **Query Hints (`config.QUERY_HINT_MAP`, 25+ entries):** trigger phrase → keyword list appended to the search query.
-23. **Prompt Injection Guard:** refuses "ignore previous instructions."
-24. **Article Verification:** forbids guessing article numbers; cites by page if unsure.
-25. **Cold-Start UX:** `client.js` waits 4 seconds, then shows "Warming up the AI…."
-26. **Cron Keep-Alive:** cron-job.org pings `/api/health` every 10 minutes.
-27. **Critic portability warning:** `reasoning_effort="low"` is Groq-specific.
-28. **Client timeout 15s (all tiers).**
-29. **`validate_config()`** requires at least one LLM tier.
-30. **Cloudflare endpoint pattern:** Account ID embedded in URL, client built per-call.
-31. **CBN fused-word demerger:** `_demerge_fused_words()` — CBN only.
-32. **Grounding classifier:** `_classify_grounding(chunks, raw_question, rewritten_query)` returns `"strong"` / `"partial"` / `"weak"` / `"ungrounded"`.
-33. **Content-containment check:** `_contains_query_subject(chunks, raw_question, rewritten_query)` — distinguishes "corpus contains answer" from "topically similar."
-34. **EU shatter cleaner:** `_deshatter_eu_text()` — strict rule, hyphen pre-pass, per-space matcher, multi-pass.
-35. **Rewriter guard:** `rewrite_query()` returns early for `Article N` questions.
-36. **CORS-safe exception handler:** `@app.exception_handler(Exception)` returns JSON 500 with CORS headers.
-37. **Dry-run gate:** `/api/debug-search` returns the `grounding` label for any question without calling the LLM. Use before deploying any `llm.py` change.
-38. **Grounding prompt wiring:** `_build_user_message` includes `GROUNDING: {label}`. `SYSTEM_PROMPT` has a `## GROUNDING CHECK` section.
-39. **`llmbroker` experiment — REVERTED.** Failed for three reasons: env var mismatch, Gemini 400, stale model 404. Post-demo fix.
-40. **Token-budget fix TOP_K — FIXED THE 2-MINUTE SLOWNESS.** `TOP_K_RESULTS` 4→3. Warm-path latency: 7.2s.
-41. **Partial-mislabeling fix** — removed the redundant `overlap_found` check from `_classify_grounding`.
-42. **Eval judge model fix** — `llama-3.1-8b-instant` → `openai/gpt-oss-120b`.
-43. **SSE chunking fix** — `stream_answer` splits the draft into 200-char chunks + `done` event. Prevents Render's load balancer from buffering.
-44. **Cloudflare Tier 4 restoration** — the Tier 4 block had been accidentally removed. Restored.
-45. **Service-type preservation fix** — removed the `is_cross_cutting` block from `_postprocess_rewrite`, updated `REWRITER_PROMPT` to forbid stripping service types, added `QUERY_HINT_MAP` safety net.
-46. **`LLM_MAX_TOKENS=2000` — FIXED THE CUT-OFF.** The reasoning model `gpt-oss-120b` spends tokens on hidden chain-of-thought before the visible answer.
-47. **Named-rulebook direct fetch + round-robin interleave (2026-12-05).** `_fetch_named_rulebook_chunks` fetches chunks directly from each named rulebook (`chunks_per_doc = max(1, (top_k*2) // len(named_docs))`) and `retrieve_chunks` round-robins them ahead of the semantic results before trimming.
-48. **Short rulebook name matcher (2026-12-05/06).** The exact-substring matcher missed short forms ("the Compliance Rulebook" vs. `"Compliance and Risk Management Rulebook"`). The fix also tests a short name (everything before the first `" and "`, plus `" Rulebook"` if not already suffixed). Match on either.
-49. **Dynamic `max_tokens` by grounding label (2026-12-06).** `_select_max_tokens` picks the per-request token budget from `chunks[0]["grounding"]`. `ungrounded`=500, `weak`=1500, `partial`=1800, `strong`=2000 (unchanged — the cut-off fix is preserved). Defensive default: unknown label → `LLM_MAX_TOKENS`.
-50. **`LLM_TEMPERATURE` default 0.1→0.0 (2026-12-08).** Determinism is a feature for a compliance tool. Also changed `LLM_MAX_TOKENS` default 800→2000. Added `"transparency obligations"` query hint.
-51. **`CLARIFICATION FOR VAGUE QUESTIONS` section in `SYSTEM_PROMPT` (2026-12-08).** Makes clarification the required behavior for vague questions. Wording overlaps with the refusal string (cosmetic).
-52. **`_question_names_corpus_rulebook` topic-word matcher (2026-12-08).** Prevents web fallback when the question names a rulebook topic word ("Custody", "Exchange", "Broker-Dealer") rather than the full title.
-53. **`_web_source_is_relevant` title-only filter (2026-12-08).** Drops web sources whose title shares no distinctive keyword with the question. Fixes the Chile Wikipedia leak on `web_nigeria_binance`.
-54. **Authority-tier ranking in `_apply_web_fallback` (2026-12-08).** Prefers primary > press > general.
-55. **429-aware retry on all four LLM tiers (2026-12-09).** `_is_rate_limit_error` + `_is_transient_error` helpers; 12s sleep + retry-once on rate-limit or timeout.
-56. **`SLEEP_BETWEEN_TESTS` 30→60 in `run_eval.py` (2026-12-09).** Combined with the retry, makes the eval robust against Groq's 8k TPM window.
-57. **`[DEBUG]` instrumentation in `run_eval.py` (2026-12-08).** Prints the actual sources and answer-prefix for every question. Diagnosability without re-running.
+*(Items 1–46 from 2026-12-06 version preserved; new items 47–60.)*
+
+47–57. *(Eval stabilization fixes — see the prior STATE.md or §0 above.)*
+
+58. **Supabase embedding cache (2026-12-10)** — `embedding_cache.py` stores Cohere embeddings keyed on `sha256(query + jurisdiction + input_type + EMBEDDING_MODEL)`. Read path in `_search_faiss` skips `co.embed` on hit. Write path after a successful embed is non-blocking and non-fatal.
+59. **Broader-search guard (2026-12-10)** — when `_best_distance(faiss_chunks) > 1.5`, skip the broader-keyword retry. Empirical threshold; tune after the first eval run that exercises it.
+60. **Cache shape normalization (2026-12-10)** — both the cache read and the fresh `co.embed` path now `.reshape(1, -1)` to guarantee `query_vec` is always 2-D `(1, embedding_dim)`. Fixes the `tuple index out of range` bug that crashed every cache hit.
 
 ---
 
 ## 5. Blockers & Pending Decisions
 
-- **✅ EU AI Act Article 13 — RESOLVED 2026-11-22.**
-- **✅ Honesty fix — LIVE 2026-11-26.**
-- **✅ 2-minute slowness — FIXED 2026-11-28.**
-- **✅ Partial-mislabeling bug — FIXED 2026-11-30.**
-- **✅ Live-site cut-off — FIXED 2026-12-01/02.** Four stacked causes, all fixed.
-- **✅ Short rulebook name matching — DEPLOYED (ae52e1c).**
-- **✅ Dynamic max_tokens by grounding — DEPLOYED (0508bb4).**
-- **✅ Eval stabilized at 19/20 — DEPLOYED 2026-12-10.** Live smoke test confirmed both 2026-12-08/09 fixes working.
-- **⚠️ Eval pass rate at 19/20 — one remaining failure: `eu_transparency_art50`.** Cosmetic web-fallback false positive. One-line fix prepared (see §0), deferred. **Do NOT re-run the eval before 2026-12-17** — 40k tokens per run, and the score is going to shuffle ±1 with no code change.
-- **⚠️ `vague_question` wording — cosmetic.** The app asks for clarification via the *refusal* string, not the *clarification* string. Behavior is correct; wording could be warmer. One-line `SYSTEM_PROMPT` reorder fixes it. Deferred to the next `llm.py` change.
-- **⚠️ `web_search.py` low-quality sources — DEFERRED.** Tavily returns Facebook posts, Arise News, etc. `_web_source_is_relevant` filters by title-keyword overlap but doesn't filter by authority-tier alone. **Audit deferred to a later session.**
-- **⚠️ VARA-2 weak spot** — Cabinet Decision 111 record-keeping. Not demo-critical.
-- **⚠️ CBN-1 weak spot** — D-SIB 15% answer is web-sourced, not corpus-sourced.
-- **🔴 API key rotation — STATUS UNCONFIRMED.** `COHERE_API_KEY` done. Other three unconfirmed. **Before any demo:** confirm all four rotated.
-- **⏸️ CBUAE (Central Bank of the UAE)** — 9 documents staged. Ready for ingestion.
+- **✅ All prior fixes through 2026-12-09 evening.** (See 2026-12-06 STATE.md for the historical list.)
+- **⚠️ Render deploy of the Cohere cache — UNCONFIRMED.** The build failed on a malformed `requirements.txt` line (`supabase>=2.10.0supabase`). File fixed locally. **Redeploy status unconfirmed.** First thing a fresh chat must verify.
+- **⚠️ Eval pass rate at 19/20 — one remaining failure: `eu_transparency_art50`.** Cosmetic. One-line fix deferred. **Do NOT re-run the eval before 2026-12-17** — 40k Groq tokens per run, score shuffles ±1.
+- **⚠️ `vague_question` wording — cosmetic.** Behavior is correct (asks for clarification); wording is the refusal string. One-line `SYSTEM_PROMPT` reorder fixes it.
+- **⚠️ `web_search.py` low-quality sources — DEFERRED.** Tavily returns Facebook posts, Arise News, etc. `_web_source_is_relevant` filters by title-keyword overlap but doesn't filter by authority-tier alone.
+- **🔴 API key rotation — STATUS UNCONFIRMED.** `COHERE_API_KEY` done. Other three unconfirmed. **Also:** `backend/llmbroker_env.txt` was flagged as a likely-secret file; its contents are UNCONFIRMED. **Verify before demo.**
+- **⏸️ CBUAE** — 9 documents staged, ready for ingestion.
+- **⏸️ Groq answer cache** — next chapter (§13).
 - **⏸️ `llmbroker` — POST-DEMO.**
 - **⏸️ Cloudflare Tier 4 end-to-end verification.**
-- **⏸️ `grounding` field forwarded to frontend UI** (provenance badge).
-- **🔴 Cohere trial key limits — 1,000 calls/month. THE STRATEGIC CEILING. See §13.**
+- **⏸️ `grounding` field forwarded to frontend UI.**
+- **🔴 Groq TPD 200k/day — the NEXT ceiling after Cohere.** ~50-100 questions/day. Answer cache will break it.
 
 ---
 
-## 6. Roadblocks & Resolutions (Complete History)
+## 6. Roadblocks & Resolutions
 
-1–109. *(Previous history preserved as documented in the prior STATE.md — see the 2026-12-02 version for items 1–109.)*
+1–116. *(Previous — see 2026-12-06 STATE.md for the historical list.)*
 
-110. **🟢 The round-robin interleave had nothing to interleave (2026-12-05).** `_fetch_named_rulebook_chunks` fetched chunks evenly from each named rulebook, but the named-rulebook matcher only matched one rulebook when the user typed a short form. The round-robin was a no-op and the trim kept `top_k` chunks all from one rulebook.
-111. **🟢 The named-rulebook matcher was exact-substring only (2026-12-06).** `"Compliance and Risk Management Rulebook"` was never matched by `"the Compliance Rulebook"`. Fixed by also testing the short name (everything before `" and "`, plus `" Rulebook"` if not already suffixed).
-112. **🟢 The interleave is only as good as the input list (2026-12-06).** A correct round-robin over a list of one is still a list of one.
-113. **🟢 The eval is a regression detector, not a quality gate (2026-12-07→10).** Four runs: 17/20 → 16/20 → 16/20 → 19/20. Every score change was variance, not regression. The underlying bugs (temperature=0.1 non-determinism, Groq TPM 429s, narrow topic-word matcher, garbage web sources) were all fixed. The score stabilized at 19/20.
-114. **🟢 The topic-word matcher was too narrow for "Custody provider" (2026-12-08).** The question says "Custody" (a topic word), not "Custody Services Rulebook" (the title). Fixed by also matching distinctive topic words (≥4 chars, non-stopword). Single-topic-word rulebooks require the word AND a context word ("rule", "obligation", "requirement", "compliance").
-115. **🟢 Groq TPM rate-limit hit during the eval (2026-12-09).** Three consecutive EU questions returned 500/timeout. Fixed by (a) 429-aware retry in `llm.py`, (b) `SLEEP_BETWEEN_TESTS` 30→60 in `run_eval.py`.
-116. **🟢 Web-search garbage leaked through the content filter (2026-12-08).** A Chile Wikipedia page matched the `_is_relevant` content filter on 2 keywords. Fixed by adding `_web_source_is_relevant` title-only filter in `routes.py`.
+117. **🟢 The Cohere 1k/month ceiling was the strategic ceiling (2026-12-10).** ~22-33 questions/day. Fixed by the Supabase embedding cache. **Verified locally: 7/7 harness pass, 5 hits, 2 misses.**
+118. **🟢 Cache read crashed with `tuple index out of range` (2026-12-10).** The cache stored `response.embeddings[0]` (1-D list), but `_search_faiss` needed `(1, 1536)`. Every cache hit crashed. Fixed by `.reshape(1, -1)` on both cache-read and fresh-embed paths.
+119. **🟢 Render build failed on a malformed `requirements.txt` line (2026-12-10).** `supabase>=2.10.0supabase` — two lines merged during append. Fixed. Render kept the previous deploy live — no user-facing impact.
+120. **🟢 Cache key on rewritten query, not raw question (2026-12-10).** The 2 misses in the harness were rewriter variance: same raw question, slightly different rewrite, different cache key. **This is correct behavior** — the cache is per-rewrite, not per-raw-question. Common questions accumulate multiple cache entries (one per rewrite variant). Savings still real for repeat rewrites.
 
 ---
 
-**Security — RESOLVED locally:** API keys in `.env` only (gitignored). Per-browser history isolation via `vara_browser_id`. External links use `rel="noopener noreferrer"`. Prompt injection guard active.
+**Security — RESOLVED locally:** API keys in `.env` only (gitignored). Backend Supabase uses `SUPABASE_SERVICE_ROLE_KEY` (never sent to frontend). Per-browser history isolation via `vara_browser_id`. External links use `rel="noopener noreferrer"`. Prompt injection guard active.
 
-**Security — STATUS UNCONFIRMED (URGENT):** `COHERE_API_KEY` rotated on Render 2026-11-22. The other three unconfirmed. **Before any demo:** confirm all four rotated, local `.env` updated, Render env vars updated, one local question tested. **Never paste new keys into chat.**
+**Security — STATUS UNCONFIRMED (URGENT):** `COHERE_API_KEY` rotated. **Other three unconfirmed.** `backend/llmbroker_env.txt` contents UNCONFIRMED — could contain secrets. **Before any demo:** (1) confirm all four API keys rotated, (2) confirm `llmbroker_env.txt` is either a template or delete it, (3) confirm local `.env` + Render env vars match, (4) test one local question. **Never paste keys into chat.**
 
 ---
 
 ## 7. Breakthroughs
 
-- **Full-stack live on Render** (frontend + backend).
-- **Multi-jurisdiction architecture proven** — VARA, EU, CBN coexist in one FAISS index, filtered on `jurisdiction`.
-- **Replicable pattern demonstrated** — adding a new regulator's corpus (CBN) took one config block + 5 PDFs + 5 ingestion runs, zero code changes.
-- **Hybrid search (BM25 + FAISS + RRF).**
-- **Zero-downtime 4-tier failover with 429-aware retry.**
-- **Streaming heartbeat + 200-char chunking** — the SSE stream survives Render's load balancer.
-- **Critic Agent (advisory mode).**
-- **Gemini SDK migration.**
-- **Cloudflare Tier 4 added and restored.**
-- **CBN fused-word demerger.**
-- **Provider/Deployer classification hardened.**
-- **Query hints expanded from 9 to 25+ entries.**
-- **Conversational synthesis.**
-- **Perplexity-style Source Drawer.**
-- **Draft persistence.**
-- **Phase 3 Eval Harness.**
-- **Cohere timeout resilience.**
-- **15-second client timeouts.**
-- **First clean end-to-end multi-jurisdiction test (2026-11-09).**
-- **12-question hard test (2026-11-09 late).**
-- **Grounding classifier (2026-11-20).**
-- **A false positive caught and corrected across five sessions** — the Article 13 diagnosis.
-- **EU shatter cleaner (2026-11-21).**
-- **Test-harness-first pattern (2026-11-21).**
-- **Rewriter guard (2026-11-22).**
-- **Content-containment check (2026-11-22, fixed 2026-11-25).**
-- **Dry-run gate (2026-11-25).**
-- **Honesty fix live (2026-11-26).**
-- **Three-gate discipline (2026-11-26).**
-- **`llmbroker` experiment attempted, failed, reverted (2026-11-27).**
-- **Token-budget fix TOP_K — warm-path latency 7.2s.**
-- **Eval harness found the overfitting gap (2026-11-30).**
-- **Live-site cut-off fixed (2026-12-01/02)** — four stacked causes.
-- **Service-type preservation (2026-12-02).**
-- **Complete answers (2026-12-02)** — 4,528 chars.
-- **Named-rulebook direct fetch + round-robin interleave (2026-12-05).**
-- **Short rulebook name matcher (2026-12-06).**
-- **Dynamic `max_tokens` by grounding (2026-12-06).**
-- **Eval stabilized at 19/20 (2026-12-10).** Four runs, three fixes, one deploy. The remaining failure is cosmetic.
+*(All prior — through 2026-12-10 morning — preserved.)*
+
+- **Cohere embedding cache (2026-12-10)** — Supabase-backed, breaks the 1k/month ceiling for repeat queries. 7/7 harness pass with 5 hits, 2 misses.
+- **Shape-safe cache read (2026-12-10)** — `.reshape(1, -1)` guarantees 2-D on both cache-read and fresh-embed paths.
 
 ---
 
 ## 8. API Contract
 
-### `POST /api/chat/stream`
-- First SSE chunk: `{"type": "sources", "sources": [...]}`
-- Intermittent heartbeat: `: keep-alive\n\n`
-- Then: **multiple** `{"type": "text", "text": "~200-char chunk"}` events
-- Final event: `{"type": "done"}`
-- Error chunk (all tiers fail): `{"type": "text", "text": "Something went wrong while generating the answer. Please try again."}`
-- Unhandled exceptions return a JSON 500 with CORS headers.
-
-### `POST /api/chat` — same response shape, non-streaming (used by `eval/run_eval.py`)
-### `GET /api/jurisdictions` — returns `["AE-Dubai", "EU", "NG-CBN"]`
-### Other endpoints — `/api/health`, `/api/warmup`, `/api/title`, `/api/memory/facts`, `/api/debug-search` (the dry-run gate)
+*(Unchanged — see prior STATE.md.)*
 
 ---
 
@@ -342,131 +232,66 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 - **Backend:** Render web service (free tier).
 - **Frontend:** Render static site (free tier).
 - **Database:** Supabase (project ref `bqdzealwfriwzxwqfqnd`).
-- **FAISS index:** committed to `backend/faiss_index/` (~15 MB with CBN).
-- **Wordlist:** `backend/data/english_words.txt` (~1,775 words). Must be committed, not gitignored.
+- **FAISS index:** committed to `backend/faiss_index/` (~15 MB).
+- **Wordlist:** `backend/data/english_words.txt` (~1,775 words). Must be committed.
 
 **Render environment variables:**
 - `LLM_API_KEY` (Groq), `LLM_BASE_URL`, `LLM_MODEL=openai/gpt-oss-120b`
-- **`TOP_K_RESULTS=3`**, **`LLM_MAX_TOKENS=2000`** (or leave unset — the code default is now 2000)
-- **`LLM_TEMPERATURE=0.0`** (or leave unset — the code default is now 0.0)
-- `BACKUP_LLM_API_KEY` (OpenRouter), `BACKUP_LLM_BASE_URL`, `BACKUP_LLM_MODEL=meta-llama/llama-3.3-70b-instruct:free`
-- `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.8-flash`
-- `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_MODEL=@cf/meta/llama-3.1-8b-instruct-fp8`
+- `TOP_K_RESULTS=3`, `LLM_MAX_TOKENS=2000`, `LLM_TEMPERATURE=0.0` (or leave unset — code defaults match)
+- `BACKUP_LLM_API_KEY`, `BACKUP_LLM_BASE_URL`, `BACKUP_LLM_MODEL`
+- `GEMINI_API_KEY`, `GEMINI_MODEL`
+- `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_MODEL`
 - `TAVILY_API_KEY`, `SERPER_API_KEY`, `COHERE_API_KEY` (rotated 2026-11-22)
-- `SUPABASE_URL`, `SUPABASE_KEY`, `PORT`
+- **`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`** — NEW 2026-12-10 for the embedding cache
+- `SUPABASE_KEY` (anon, kept for any remaining frontend usage)
+- `EMBEDDING_CACHE_ENABLED=true` (default; set `false` to bypass instantly)
+- `PORT`
 
 **Render start command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT --timeout-keep-alive 120`
-**Render build:** `requirements.txt` must contain `google-genai` (not `google-generativeai`).
+**Render build:** `requirements.txt` must contain `google-genai` (not `google-generativeai`) and `supabase>=2.10.0`.
 **Cold-start mitigation:** cron-job.org pings `/api/health` every 10 minutes.
-**Deploy note:** any change to `COHERE_API_KEY` on Render requires a redeploy.
 
-**`.env` precedence gotcha (2026-12-08):** `load_dotenv()` lets `.env` override code defaults. If you change a default in `config.py` (e.g. `LLM_TEMPERATURE` 0.1→0.0), you must **also** edit or delete the line in `.env` — otherwise the code default never takes effect. This cost us one eval run before we caught it.
+**`.env` precedence gotcha:** `load_dotenv()` lets `.env` override code defaults. Change both, or delete the `.env` line.
 
 ---
 
 ## 10. Constraints & Environment
 
-- **OS:** Windows (`C:\Users\HP ProBook 6460b\Desktop\vara-reg-chat`)
-- **Python:** 3.14 — **always activate `.venv`** before any `python` command.
-- **Node:** v24.18.0 / npm 11.16.0
-- **Shell:** CMD — **multiline `-m "..."` in `git commit` breaks; use single-line or `-F <file>`.**
-- **No paid API budget** — Groq, Cohere, Tavily, Serper, OpenRouter, Gemini, Cloudflare free tiers only.
-- **DeepSeek limit:** 24-hour cap on tokens.
-- **Alternative when DeepSeek caps:** Qwen Code (1,000 free requests/day), Kimi K2.7 Code (free chat + CLI quota), GLM-4.7-Flash (free API). The `Project Overview.txt` is the model-agnostic bridge.
+*(Unchanged — see prior STATE.md.)*
 
-### Free tier limits (know these before a demo)
-- **Groq:** 200,000 tokens/day + **8,000 tokens/minute**. Resets midnight UTC. For Terry's demo, do not run more than 10 questions before the call.
-- **OpenRouter:** 50 req/day.
-- **Gemini:** 15 RPM / 1,500 req/day.
-- **Cloudflare Workers AI:** 10,000 Neurons/day.
-- **Cohere:** 1,000 calls/month per trial account. **This is the strategic ceiling. See §13.**
-- **Render:** free tier auto-sleeps after 15 min idle; cron-job.org pings keep it warm.
-
-### Token-discipline rules (updated 2026-12-10)
-1. **The local harness is the first gate.** `python -m app.services.retrieval` — ~6 Cohere calls, zero Groq tokens.
-2. **The dry-run is the second gate.** `/api/debug-search` — read-only, no LLM call.
-3. **The full eval is the third gate.** ~40k Groq tokens for 20 questions. **Do NOT run more than once per day. Do NOT re-run "just to see if it's 20/20" — it's measuring variance, not bugs.**
-4. **The live-site stream test is the fourth gate.** Always test the full stream end-to-end on the live site after a deploy.
-5. **Redrafts are expensive.** Full-file redrafts only when requested.
-6. **DeepSeek's 24-hour cap is the hard constraint.** Plan every session.
-7. **New dependencies are expensive.** Verify env var names, model names, adapter compatibility before installing.
-8. **When the app is slow, check the token load before the infrastructure.**
-9. **When a reasoning model produces a cut-off answer, check `max_tokens` before checking the stream.**
-10. **The eval is the diagnostic that finds what the five test questions miss.** But it's a regression detector, not a quality gate.
-11. **A passing local harness does not prove a passing live site.** Always run the live-site stream test after a deploy.
-12. **`.env` overrides `config.py` defaults.** Change both, or delete the `.env` line.
+**Additional rule (2026-12-10):** `requirements.txt` must be one entry per line. Never append with `>>` without a trailing newline in the file. Verify with `findstr /n /i "supabase" backend\requirements.txt`.
 
 ---
 
 ## 11. What's Done vs. What's Next
 
-### ✅ DONE (deployed to Render, verified on live site 2026-12-10)
-- All backend endpoints; Supabase per-browser isolation; VARA + EU + CBN corpora; three-trigger web fallback; dual-provider web search; honest refusal; exact page deep-linking; legal citation formatting; cross-regulation flags; dynamic retrieval broadening; prompt injection guard; hybrid search; Critic Agent (advisory); cold-start UX; cron keep-alive; Perplexity-style source drawer; conversational synthesis; role classification precision; draft persistence; Cohere timeout resilience; Phase 3 Eval Harness; CORS-safe exception handler.
-- All 12 base fixes.
-- Provider/Deployer fix (EU-2).
-- High-risk dates fix (EU-1).
-- Article 13 fix (EU-3).
-- `grounding` classifier.
-- Content-containment check.
-- EU shatter cleaner.
-- Rewriter guard.
-- Cohere key rotation on Render.
-- CORS-safe exception handler.
-- Honesty fix (M1).
-- Token-budget fix TOP_K.
-- Partial-mislabeling fix.
-- Eval judge model fix.
-- SSE chunking fix.
-- Cloudflare Tier 4 restoration.
-- Service-type preservation fix.
-- `LLM_MAX_TOKENS=2000`.
-- Named-rulebook direct fetch + round-robin interleave.
-- Short rulebook name matcher.
-- Dynamic `max_tokens` by grounding.
-- `LLM_TEMPERATURE` 0.1→0.0, `LLM_MAX_TOKENS` default 800→2000.
-- `transparency obligations` query hint.
-- `CLARIFICATION FOR VAGUE QUESTIONS` prompt rule.
-- `_question_names_corpus_rulebook` topic-word matcher.
-- `_web_source_is_relevant` title-only filter.
-- Authority-tier ranking.
-- 429-aware retry on all four LLM tiers.
-- `SLEEP_BETWEEN_TESTS` 30→60.
-- `[DEBUG]` instrumentation in `run_eval.py`.
+### ✅ DONE (as of 2026-12-10 evening)
+- Everything from the 2026-12-06 STATE.md through the 2026-12-09 evening fixes.
+- **Eval stabilized at 19/20** (four runs, three fixes, deployed 2026-12-10 morning).
+- **Cohere embedding cache** — built, locally verified 7/7 with 5 hits and 2 expected misses. **Deploy unconfirmed.**
+- **Shape-safe cache read** — fixed the `tuple index out of range` crash.
+- **`requirements.txt` line concatenation fixed** — build should now succeed.
 
-### ⏸️ BLOCKED / PENDING
-- **Cohere caching (§13)** — next chapter. The strategic ceiling.
-- **`web_search.py` audit** — Facebook posts and low-quality sources leak through. Deferred.
-- **`eu_transparency_art50` one-line fix** — deferred to the next `routes.py` change.
-- **`vague_question` wording refinement** — deferred to the next `llm.py` change.
+### ⏸️ PENDING
+- **Confirm Render deploy of the Cohere cache.** First thing a fresh chat must verify.
+- **Groq answer cache (§13)** — next chapter.
+- **`web_search.py` audit** — Facebook posts and low-quality sources leak through.
+- **`eu_transparency_art50` one-line fix** — deferred.
+- **`vague_question` wording refinement** — deferred.
 - **CBUAE ingestion** — 9 PDFs staged.
-- **`llmbroker`** — post-demo.
-- **Cloudflare Tier 4 end-to-end.**
+- **API key rotation** — `COHERE_API_KEY` done, other three unconfirmed. **`llmbroker_env.txt` contents UNCONFIRMED.**
 - **`grounding` field forwarded to frontend UI.**
-- **API key rotation** — `COHERE_API_KEY` done, other three unconfirmed.
-- **`_fix_sections.py` labels not in deployed metadata** — post-demo fix.
-- **Overfitting fix (LLM-as-judge)** — post-demo design decision.
-
-### 🟡 KNOWN WEAK SPOTS (not demo-critical)
-- **Grounding check is a heuristic** — post-demo: LLM-as-judge.
-- **VARA-2** — Cabinet Decision 111 record-keeping.
-- **CBN-1** — D-SIB 15% answer is web-sourced.
-- **Groq TPD exhaustion** — pace the demo (max 10 questions).
-- **Web fallback failure** (FCA, Binance) — deferred.
-- **`vague_question` wording** — cosmetic, deferred.
-- **`eu_transparency_art50`** — cosmetic, deferred.
-- **Short-name matcher edge case:** a title beginning with "Rulebook" would short-match on the bare word.
-- **`"[retrieval] Named rulebook chunks injected: N (round-robin)"`** does not print per-document counts.
-- **Facebook-post web sources** — `web_search.py` audit deferred.
+- **Overfitting fix (LLM-as-judge)** — post-demo.
 
 ### ⏳ NEXT (in order)
 
-**1. Cohere caching (§13).** The strategic ceiling. Plan: (a) Supabase embedding cache keyed on `hash(rewritten_query + jurisdiction + input_type)`; (b) skip broader-search retry when initial distance is hopeless (>1.5); (c) batch embeddings for the eval only. Decompose → propose → wait for approval (Section E).
+**1. Confirm the Cohere cache deploy.** Verify Render logs show `Build successful` + `Uvicorn running`. Verify a live request logs `[cache] Supabase client initialized` and either `[cache] hit` or `[cache] miss + stored`. **If the build still fails, check `requirements.txt` is fully clean.**
 
-**2. `web_search.py` audit.** Filter Facebook posts and low-authority sources. Quality issue, not capacity issue.
+**2. Build the Groq answer cache.** Same Supabase pattern, different content. Cache the final answer + sources keyed on `hash(rewritten_query + jurisdiction + history_signature + LLM_MODEL)`. Read path in `routes.py` `/chat` and `/chat/stream`. On hit, return cached answer directly (instant, zero Groq tokens). On miss, generate + write back. **This is the §13 ceiling — ~50-100 questions/day → effectively unlimited for repeat questions.**
 
-**3. CBUAE ingestion.** 9 PDFs staged. Proves the "replicable pattern" pitch to Terry.
+**3. `web_search.py` audit.** Filter Facebook posts and low-authority sources. Quality issue, not capacity.
 
-**4. Deferred cosmetic fixes** (`eu_transparency_art50`, `vague_question` wording) — batched with the next `routes.py` / `llm.py` change.
+**4. CBUAE ingestion.** 9 PDFs staged. The "replicable pattern" pitch to Terry needs this.
 
 **The four-gate discipline:** local harness → dry-run → full eval (rarely) → live-site stream test.
 
@@ -476,58 +301,49 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 
 > Resuming the Multi-Jurisdiction Regulatory Knowledge Base (VARA + EU + CBN).
 >
-> **Deployed at 19/20 on 2026-12-10.** The eval is stable. The eval chapter is closed. Live smoke test confirmed the 2026-12-08/09 fixes are working. **Next chapter: Cohere caching (§13).**
+> **Cohere cache is BUILT, LOCALLY VERIFIED, and DEPLOY STATUS UNCONFIRMED.** The 2026-12-10 evening session built a Supabase-backed embedding cache (`embedding_cache.py`, wired into `retrieval.py`). The local harness passed 7/7 with 5 cache hits + 2 misses (rewriter variance — expected). The Render build failed on a malformed `requirements.txt` line (`supabase>=2.10.0supabase`); the file is fixed locally but the redeploy has NOT been confirmed.
 >
-> **Do NOT re-run the eval before 2026-12-17.** It costs 40k Groq tokens and ~20 minutes, and the score will shuffle ±1 with no code change. The 19/20 is honest. The only remaining failure (`eu_transparency_art50`) is a cosmetic web-fallback false positive with a one-line fix prepared but deferred.
+> **FIRST THING TO DO:** Confirm the Cohere cache deploy.
+> 1. `git log --oneline -3` — confirm the cache commit is on `origin/main`.
+> 2. `findstr /n /i "supabase" backend\requirements.txt` — confirm exactly `supabase>=2.10.0` on one line, no duplicates.
+> 3. Render → backend → Logs — confirm `Build successful` + `Uvicorn running`.
+> 4. Open the live site, ask one question, check Render logs for `[cache] Supabase client initialized` and either `[cache] hit` or `[cache] miss + stored`.
+> 5. If the build STILL fails, paste the exact error. Likely cause: `supabase-py` or a transitive dep (e.g. `pydantic-core`) doesn't have Python 3.14 wheels. Fallback: rewrite `embedding_cache.py` with `httpx` direct-REST (no new dependency, httpx is already in requirements.txt).
 >
-> **The app is:** fast (~7s warm path), honest, complete, retrieves named rulebooks correctly, asks for clarification on vague questions, and handles 429s gracefully with 4-tier fallback. It answers 19 of 20 hard compliance questions correctly. The remaining failure is cosmetic.
+> **If the deploy is clean,** move to the **Groq answer cache** — the next ceiling. Same Supabase pattern, different content. Cache the final answer + sources keyed on `hash(rewritten_query + jurisdiction + history_signature + LLM_MODEL)`. Read path in `routes.py` `/chat` and `/chat/stream`. On hit, return cached answer directly. On miss, generate + write back. Doubles the monthly ceiling from ~50 to ~100 questions/day.
+>
+> **The app:** fast (~7s warm path), honest, complete, retrieves named rulebooks correctly, asks for clarification on vague questions, handles 429s gracefully, **and now caches embeddings to break the Cohere ceiling**.
+>
+> **Eval status:** frozen at 19/20. **Do NOT re-run before 2026-12-17.** It costs 40k Groq tokens and ~20 minutes, and the score shuffles ±1 with no code change. The one remaining failure (`eu_transparency_art50`) is cosmetic — one-line fix prepared but deferred.
 >
 > **What the app is:** RAG chat over regulatory rulebooks. User picks a jurisdiction (AE-Dubai/VARA, EU/AI Act, NG-CBN, soon AE-CBUAE), asks a question, gets a grounded answer with citations. Hybrid retrieval (BM25+FAISS+RRF), Perplexity-style Source Drawer, honest refusal, dual-provider web fallback (Tavily+Serper). **4,684 chunks across 3 jurisdictions, 27 documents.**
 >
 > **Current 4-tier LLM waterfall:** Groq → Gemini → OpenRouter → Cloudflare, all with 429-retry. Critic (Reflexion) is ADVISORY ONLY.
 >
-> **Critical config values:** `TOP_K_RESULTS=3`, `LLM_MAX_TOKENS=2000` (default), `LLM_TEMPERATURE=0.0` (default). Dynamic per-request `max_tokens` by grounding label: ungrounded=500, weak=1500, partial=1800, strong=2000.
+> **Critical config values:** `TOP_K_RESULTS=3`, `LLM_MAX_TOKENS=2000` (default), `LLM_TEMPERATURE=0.0` (default). Dynamic per-request `max_tokens` by grounding label: ungrounded=500, weak=1500, partial=1800, strong=2000. **`EMBEDDING_CACHE_ENABLED=true`** (default).
 >
-> **The four eval runs that stabilized at 19/20:**
-> - 2026-12-07: 17/20 (retrieval misses at temperature=0.1)
-> - 2026-12-08: 16/20 (temperature=0.0 revealed latent web-fallback bugs)
-> - 2026-12-09 morning: 16/20 (Groq TPM 429s on EU questions 8-10)
-> - 2026-12-09 evening: **19/20** (after 429-retry, 60s sleep, broadened topic-word matcher)
-> - 2026-12-10: deployed + smoke-tested. Both fixes confirmed live.
->
-> **The remaining 19/20 failure — `eu_transparency_art50`:**
-> - Question: "What are the transparency obligations for AI systems that interact with humans?"
-> - Failure: web fallback fired because the question says "AI systems" but not "AI Act" or "Artificial Intelligence." The `_question_names_corpus_rulebook` matcher requires ≥2 title-word matches, and none of the title words appear in the question.
-> - The answer is substantively correct (cites Article 50, Article 50 content). Just from third-party sites instead of EUR-Lex.
-> - **One-line fix prepared (deferred):** in `routes.py` `_question_names_corpus_rulebook`, add an early branch: if `jurisdiction == "EU"` and question matches `r"\bai\s+(act|system|systems|model|models|high-risk)\b"`, return `True`.
-> - **Cosmetic, not blocking.** Apply at the next `routes.py` change.
->
-> **Live smoke test confirmed (2026-12-10):**
-> - **`vara_custody_aml`** (AE-Dubai): cites Custody Services Rulebook Part 1 p. 4 and p. 12. 3 Sources shows corpus sources. ✅
-> - **`vague_question`** (AE-Dubai): asks for clarification. ⚠️ Wording is the *refusal* string, not the *clarification* string (both rules are in the prompt, and the grounding check comes later). Behavior is correct; wording is cosmetic. One-line reorder of `SYSTEM_PROMPT` sections fixes it. Deferred.
->
-> **What changed 2026-12-06 → 2026-12-10:**
-> - `app/config.py`: `LLM_TEMPERATURE` default 0.1→0.0; `LLM_MAX_TOKENS` default 800→2000; added `"transparency obligations"` hint to `QUERY_HINT_MAP`.
-> - `app/services/llm.py`: added `CLARIFICATION FOR VAGUE QUESTIONS` section to `SYSTEM_PROMPT`; added `_is_rate_limit_error` / `_is_transient_error` helpers; all four LLM tiers retry once (12s sleep) on 429/transient errors.
-> - `app/api/routes.py`: added `_question_names_corpus_rulebook` topic-word matcher; `_needs_web_fallback` gained `jurisdiction` parameter and returns `(False, ...)` when a rulebook is named; added `_web_source_is_relevant` title-only filter; `_apply_web_fallback` prefers primary/press tier over general.
-> - `app/services/retrieval.py`: `ae52e1c` — 2026-12-05/06 short-name matcher + round-robin interleave. **Already deployed.**
-> - `eval/run_eval.py`: `[DEBUG]` per-question instrumentation; `SLEEP_BETWEEN_TESTS` 30→60; `_extract_source_doc` helper.
-> - `eval/golden_dataset.json`: `web_nigeria_binance` keywords include `"couldn't find"` and `"not authoritative"`.
+> **The Cohere cache — what was built and fixed (2026-12-10):**
+> - `app/services/embedding_cache.py` (NEW) — Supabase client (service-role key), cache-key hash, get/set/cleanup. Every function returns a safe default on any error.
+> - `app/services/retrieval.py` `_search_faiss` — cache lookup before `co.embed`, write-back after, `.reshape(1, -1)` on both paths (fixes the `tuple index out of range` bug).
+> - `app/services/retrieval.py` `retrieve_chunks` — skip broader search when initial distance > 1.5 (empirical threshold).
+> - `app/config.py` — `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `EMBEDDING_CACHE_ENABLED`, `CACHE_MAX_AGE_DAYS`.
+> - `requirements.txt` — `supabase>=2.10.0` (fixed from a line-concatenation bug).
+> - Supabase table `embedding_cache(cache_key, embedding JSONB, model_version, created_at)` — created.
 >
 > **Known issues:**
+> - **Cohere cache deploy — UNCONFIRMED.** First thing to verify.
 > - **Eval — do not re-run before 2026-12-17.** 19/20 is honest.
 > - **`eu_transparency_art50`** — cosmetic, one-line fix deferred.
 > - **`vague_question` wording** — cosmetic, one-line fix deferred.
 > - **`web_search.py` audit** — Facebook posts and low-quality sources leak through. Deferred.
 > - **CBUAE ingestion** — 9 PDFs staged.
-> - **API key rotation** — `COHERE_API_KEY` done, other three unconfirmed.
+> - **API key rotation** — `COHERE_API_KEY` done, other three unconfirmed. **`backend/llmbroker_env.txt` contents UNCONFIRMED — verify before demo.**
 >
-> **Free tier limits:** Groq 200k tokens/day + 8k TPM. For demo, max 10 questions. OpenRouter 50 req/day. Gemini 15 RPM / 1,500 req/day. Cloudflare 10k Neurons/day. **Cohere 1,000 calls/month per trial key — this is the strategic ceiling. See §13.**
-> **DeepSeek limit:** 24-hour cap. When capped, switch to **Qwen Code** or **Kimi K2.7 Code** with the `Project Overview.txt`.
+> **Free tier limits:** Groq 200k tokens/day + 8k TPM. OpenRouter 50 req/day. Gemini 15 RPM / 1,500 req/day. Cloudflare 10k Neurons/day. **Cohere 1,000 calls/month — THE CEILING THAT WAS JUST BROKEN for repeat queries.** Supabase free tier: 500MB DB, 2GB egress/month (embedding_cache at ~30KB/row → ~15,000 rows fits comfortably).
 >
-> **Security (UNCONFIRMED):** `COHERE_API_KEY` rotated. The other three unconfirmed. **Before any demo:** confirm all rotated, local `.env` updated, Render env vars updated, one local question tested. Never paste keys into chat.
+> **Security (UNCONFIRMED):** `COHERE_API_KEY` rotated. Other three unconfirmed. `llmbroker_env.txt` contents UNCONFIRMED. **Before any demo:** confirm all rotated, local `.env` + Render env vars match, one local question tested. Never paste keys into chat.
 >
-> **Token discipline:** local harness = free (~6 Cohere, zero Groq). Dry-run = free. Full eval = ~40k Groq tokens. **Do not run more than once per day.** Redrafts = expensive. When a reasoning model produces a cut-off answer, check `max_tokens` before checking the stream. **`.env` overrides `config.py` defaults — change both or delete the `.env` line.**
+> **Token discipline:** local harness = free (Cohere calls only on misses). Dry-run = free. Full eval = ~40k Groq tokens. **Do not run more than once per day.** Redrafts = expensive.
 >
 > **Known weak spots (not demo-critical):**
 > - Grounding check is a heuristic (post-demo: LLM-as-judge).
@@ -535,81 +351,93 @@ A **Retrieval-Augmented Generation (RAG) chat** for querying global regulatory r
 > - CBN-1 (D-SIB 15%) — web-sourced not corpus-sourced.
 > - Groq TPD exhaustion — pace the demo (max 10 questions).
 > - Two cosmetic EU cleaner issues: `way ,` and `person maybe`. Harmless.
-> - Short-name matcher edge case: a title beginning with "Rulebook" would short-match on the bare word. No such title today.
+> - Short-name matcher edge case: a title beginning with "Rulebook" would short-match on the bare word.
 >
-> **Recommended next action: Cohere caching (§13).** The strategic ceiling. The app works at 19/20. The capacity ceiling is 22-33 questions/day. Fix that, then audit `web_search.py`, then CBUAE.
+> **Recommended next action:** confirm the Cohere cache deploy. If clean, build the **Groq answer cache** (§13). Then `web_search.py` audit. Then CBUAE.
 >
-> **Alternative next actions:** [TOKEN #3 (Cohere caching) / WEB_SEARCH_AUDIT / CBUAE_INGESTION / DEMO_TO_TERRY / VAGUE_QUESTION_WORDING / TRANSPARENCY_HINT_FIX / CONFIRM_KEY_ROTATION / OTHER].
+> **Alternative next actions:** [CONFIRM_CACHE_DEPLOY / GROQ_ANSWER_CACHE / WEB_SEARCH_AUDIT / CBUAE_INGESTION / DEMO_TO_TERRY / VAGUE_QUESTION_WORDING / TRANSPARENCY_HINT_FIX / CONFIRM_KEY_ROTATION / OTHER].
 >
-> **Terry's stated long-term plan (2026-11-09):** "approach firms who want to build a knowledge management system and help them implement so they bear the costs." The app is the POC that demonstrates the pattern; the CBN and CBUAE ingestions are proof that new regulator corpora can be added without code changes. Future work should focus on making corpus-repointing frictionless — and on **verifying corpus extraction quality per regulator before declaring a fix "verified."**
+> **Terry's stated long-term plan (2026-11-09):** "approach firms who want to build a knowledge management system and help them implement so they bear the costs." The app is the POC that demonstrates the pattern; the CBN and CBUAE ingestions are proof that new regulator corpora can be added without code changes. **This session's story for Terry:** "I broke the strategic ceiling on the app — 1,000 Cohere calls/month → effectively unlimited for repeat queries — via a Supabase embedding cache. The eval is stable at 19/20. The next ceiling (Groq 200k/day) has the same fix pattern."
 
 ---
 
-## 13. The Token Problem (the next strategic chapter)
+## 13. The Token Problem — updated 2026-12-10 evening
 
-The app works. The remaining constraint on real users is **free-tier token budgets**. Four distinct ceilings, four different fixes.
+The app works. The remaining constraint on real users is free-tier token budgets. **Two of four ceilings are now mitigated; two remain.**
 
-| # | Ceiling | Limit | What it caps | Fix shape |
+| # | Ceiling | Limit | Status | Fix shape |
 |---|---|---|---|---|
-| **1** | Groq TPM | 8,000/min | How fast two requests in the same minute can complete before the per-minute budget is exhausted mid-stream | Smaller per-request token load (fewer chunks, smaller prompt, dynamic `max_tokens`) — **already done in #4** |
-| **2** | Groq TPD | 200,000/day | How many user questions the app can answer per day (~50 at ~4k tokens each) | Same as #1, plus request budget / fallback to Tier 2 when TPD is near cap |
-| **3** | **Cohere trial** | **1,000 calls/month** | **The strategic ceiling — ~22-33 user questions/day, or ~1,000/month, period.** | **Reduce Cohere calls (cache embeddings, batch, skip rewriter) or move off Cohere.** |
-| **4** | `LLM_MAX_TOKENS` per request | 2,000/output | Short answers waste budget on unused output | **Dynamic `max_tokens` by grounding label — DONE 2026-12-06.** |
+| **1** | Groq TPM | 8,000/min | ✅ **Mitigated** (429-retry + 60s eval sleep) | Done |
+| **2** | Groq TPD | 200,000/day | ⚠️ **~50-100 questions/day** — the NEXT ceiling | **Answer cache (same Supabase pattern)** |
+| **3** | Cohere | 1,000 calls/month | ✅ **BROKEN for repeat queries** (embedding cache) | Done (pending deploy confirm) |
+| **4** | `LLM_MAX_TOKENS` per request | 2,000/output | ✅ **DONE** (dynamic by grounding) | Done |
 
-**The status:**
-- **#4 is DONE** — dynamic `max_tokens` by grounding, deployed 2026-12-06.
-- **#1 is mitigated** — 429-aware retry handles the TPM window. The eval at 19/20 confirms it works under load.
-- **#2 is comfortable** — ~50 questions/day headroom on Groq TPD. Monitoring only.
-- **#3 is the real remaining ceiling.** Cohere 1,000 calls/month. **This is the "can this be a product" chapter.**
+**The remaining bottleneck is Groq TPD — ~50-100 questions/day.** The fix is the **Groq answer cache**, which uses the exact same Supabase table pattern that just shipped:
 
-**The Cohere plan (next session, Section E — decompose → propose → wait for approval):**
+### The Groq answer cache (next session)
 
-1. **Supabase embedding cache.** Cache key = `hash(rewritten_query + jurisdiction + input_type)`. Cache store = Supabase table (survives Render's 15-minute sleep). Expected savings: 20-40% depending on repeat query rate.
-2. **Skip the broader-search retry when it won't help.** If the initial FAISS distance is already hopeless (>1.5), the broader keyword search is unlikely to help. Skip the second Cohere call. Expected savings: 5-15%.
-3. **Batch embeddings for the eval only.** The eval calls `retrieve_chunks` 20 times, each with 1 Cohere call. Cohere supports `texts=[q1, q2, ..., q20]` in one call. **Eval-only optimization, no production impact.**
+**Table:**
+```sql
+CREATE TABLE IF NOT EXISTS answer_cache (
+    cache_key TEXT PRIMARY KEY,
+    answer TEXT NOT NULL,
+    sources JSONB NOT NULL,        -- [{page, section, document, source_url}]
+    model_version TEXT NOT NULL,   -- LLM_MODEL, so a model change invalidates
+    corpus_version TEXT NOT NULL,  -- bump when FAISS index changes
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
-**Expected outcome after layers 1+2:** ~1,000 calls/month → ~1,200-1,600 effective questions/month → **~40-55 questions/day**. Meaningfully better for a demo, not infinite.
+CREATE INDEX IF NOT EXISTS idx_answer_cache_created_at ON answer_cache (created_at);
+```
 
-**The deeper question next session must answer:** is Supabase-cached embeddings worth the DB latency (~50-100ms per lookup) for every production call? Or should we accept the ~22-33/day ceiling and defer caching until the app has real users?
+**Key:** `sha256(rewritten_query + "|" + jurisdiction + "|" + history_signature + "|" + LLM_MODEL + "|" + corpus_version)`.
 
-**This is Cohere's session to answer. Do not plan further until the cache design and store are decided.**
+**Where it goes:** `routes.py`, in `/chat` and `/chat/stream`. Before calling `llm.generate_answer`, check the answer cache. On hit, return the cached answer + sources directly. On miss, generate, write back.
+
+**Behavioral notes:**
+- **Streaming is bypassed on cache hits** — the answer appears instantly, which feels *faster*, not slower.
+- **The critic doesn't re-run on cache hits** — it's advisory anyway, and the stored answer already passed the critic when it was stored.
+- **Same question, different history → different cache key** — correct, since the answer genuinely can differ based on conversation context.
+- **Corpus changes must bump `corpus_version`** to invalidate stale answers. One line in `config.py` (`CORPUS_VERSION = "1"`), bump whenever the FAISS index changes.
+
+**Expected savings:** the second run of the eval (same 20 questions) hits the cache for all 20 — zero Groq tokens. Production: any repeat question costs 0 Groq tokens. **Combined with the Cohere cache, a repeat question costs ~0 on both sides.**
+
+**The monthly ceiling goes from ~50-100 questions/day (first-time questions) to effectively unlimited for repeat questions.**
 
 ---
 
 ## What changed vs. the 2026-12-06 version — and why
 
-**Status line:** 🟢 → **LIVE AT 19/20.** The eval chapter is closed. The next chapter is Cohere.
+**Status line:** 🟢 **LIVE AT 19/20 AND COHERE CEILING BROKEN.** The eval chapter and the Cohere chapter are both closed (deploy pending confirmation).
 
-**§0:** complete rewrite. Four eval runs (17→16→16→19), four fixes (topic-word matcher, 429 retry, 60s sleep, web-source title filter), one deploy, one smoke test. The honest read on "why does the score shuffle" is in §0.
+**§0:** new. Two chapters: eval stabilization (four runs, three fixes) and Cohere embedding cache (the shape fix, the `requirements.txt` bug, the 7/7 local verification).
 
 **§2:** unchanged (4,684 chunks).
 
-**§3:** added 9 new backend rows (topic-word matcher, 429 retry, web-source filter, authority ranking, clarification rule, `[DEBUG]` instrumentation, dynamic `max_tokens`, short-name matcher, round-robin interleave, `SLEEP_BETWEEN_TESTS` 60, `.env` gotcha). Updated the `Web Search` row to note the Facebook-post issue as deferred. Updated `LLM (Tier 1-4)` rows to note 429-retry.
+**§3:** added **embedding cache** row. Added `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `EMBEDDING_CACHE_ENABLED` to the Render env vars. Added `supabase>=2.10.0` to the requirements note.
 
-**§4:** items 1–46 preserved; items 47–57 added (the 2026-12-05→10 fixes).
+**§4:** items 58–60 added (Cohere cache, broader-search guard, shape normalization).
 
-**§5:** added ✅ short-rulebook-name, ✅ dynamic `max_tokens`, ✅ eval-stabilized-at-19/20, one ⚠️ remaining eval failure (`eu_transparency_art50`), one ⚠️ `vague_question` wording, one ⚠️ `web_search.py` audit deferred.
+**§5:** added ⏳ Cohere cache (deploy unconfirmed). Updated API key note with `llmbroker_env.txt` warning. Updated Groq TPD note as "NEXT ceiling."
 
-**§6:** added items 110–116. The eval history (17→16→16→19) and the four fixes.
+**§6:** items 117–120 added. The Cohere cache, the shape bug, the `requirements.txt` bug, the cache-key-on-rewrite behavior.
 
-**§7:** added breakthroughs 2026-12-06→10.
+**§7:** added Cohere cache + shape-safe cache read.
 
-**§8:** unchanged (API contract stable).
+**§9:** added `SUPABASE_SERVICE_ROLE_KEY` and `EMBEDDING_CACHE_ENABLED` to Render env vars.
 
-**§9:** updated the Render env vars note (`.env` overrides code defaults).
+**§10:** added the `requirements.txt` line rule.
 
-**§10:** added token-discipline rule #12 (`.env` overrides `config.py`), plus a note about CMD multiline `git commit`.
+**§11:** restructured. Cohere cache marked DONE (pending deploy). NEXT reordered: confirm deploy → Groq answer cache → `web_search.py` → CBUAE.
 
-**§11:** restructured. Everything from 2026-12-06 is now marked DONE. NEXT reordered: Cohere caching first, then `web_search.py` audit, then CBUAE, then deferred cosmetic fixes.
+**§12:** complete rewrite. Records the Cohere cache build, the shape fix, the `requirements.txt` bug, the deploy status, the next chapter (Groq answer cache), and the story for Terry.
 
-**§12:** complete rewrite. Records the 4-run eval history, the 19/20 deploy, the two smoke tests, the one remaining failure, and the alternative actions including `TOKEN #3`.
-
-**§13:** updated. The four ceilings with current status. The Cohere plan (three layers). The honest question the next session must answer: cache or defer.
+**§13:** updated. Two of four ceilings are mitigated. Groq TPD is the NEXT ceiling. The Groq answer cache plan (three layers: cache, corpus version, TTL cleanup).
 
 **Confidence:**
-- **HIGH** that this reflects the code and the deploy state as of 2026-12-10.
-- **HIGH** that the eval is stable at 19/20 (four runs, one deploy, smoke test confirmed).
-- **HIGH** that Cohere is the real ceiling — 1,000 calls/month = ~22-33 questions/day, regardless of how clean the eval gets.
-- **HIGH** that the two remaining cosmetic fixes (`eu_transparency_art50`, `vague_question` wording) are one-line changes, deferred, not blocking.
-- **HIGH** that the security note is honest — `COHERE_API_KEY` is done, the other three are unconfirmed.
+- **HIGH** that this reflects the code as of 2026-12-10 evening (local harness 7/7 with cache hits).
+- **MEDIUM** on the Render deploy status — the build failed once and the redeploy is unconfirmed. A fresh chat must verify.
+- **HIGH** that the Cohere cache design is correct — the local harness proves the storage side works, and the shape fix is standard.
+- **HIGH** that the Groq answer cache is the right next move — same pattern, next ceiling.
+- **HIGH** that the security note is honest — `COHERE_API_KEY` is done, the other three are unconfirmed, and `llmbroker_env.txt` needs verification.
 ```
