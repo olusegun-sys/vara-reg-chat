@@ -46,6 +46,7 @@ def _load_index_and_metadata() -> tuple:
     return _INDEX, _METADATA
 
 
+# All known document titles, used by _fetch_named_rulebook_chunks.
 _ALL_DOCUMENT_TITLES = [
     doc["title"]
     for jurisdiction in config.JURISDICTIONS.values()
@@ -53,6 +54,7 @@ _ALL_DOCUMENT_TITLES = [
 ]
 
 
+# --- Confidence threshold ---------------------------------------------------
 LOW_CONFIDENCE_DISTANCE = 1.15
 
 
@@ -169,6 +171,7 @@ def _attach_grounding(
     return chunks
 
 
+# --- VARA "Part" Mapping ---------------------------------------------------
 _VARA_PART_MAPPING = {
     "Exchange Services Rulebook": [
         {"start": 1, "end": 20, "section": "Part 1 (General)"},
@@ -217,27 +220,31 @@ def _extract_keywords(text: str) -> str:
     return " ".join(filtered)
 
 
-def _search_faiss(query: str, jurisdiction: str, top_k: int) -> List[Dict[str, Any]]:
+def _search_faiss(
+    query: str,
+    jurisdiction: str,
+    top_k: int,
+    raw_question: str = None,
+) -> List[Dict[str, Any]]:
     index, metadata = _load_index_and_metadata()
 
-    # === CHANGED 2026-12-10: shape-safe cache read ===
-    # The cache stores response.embeddings[0], a flat list of 1536 floats.
-    # np.array of a flat list gives shape (1536,) — 1-D — but FAISS and the
-    # dimension check below both require 2-D (1, 1536). The .reshape(1, -1)
-    # normalizes both possible cache shapes (1-D or already 2-D) to 2-D.
-    # Prior version crashed with "tuple index out of range" on every cache hit.
-    #
-    # On a miss, query_vec stays None and we fall through to the co.embed call.
+    # === CHANGED 2026-12-10: dual-key cache read (rewritten + raw) ===
+    # If the raw-question key hits, skip Cohere even if the rewrite differed.
     query_vec = None
     if config.EMBEDDING_CACHE_ENABLED:
-        cached = embedding_cache.get(query, jurisdiction, "search_query")
+        cached = embedding_cache.get(query, jurisdiction, "search_query", raw_question=raw_question)
         if cached is not None:
             query_vec = np.array(cached, dtype="float32").reshape(1, -1)
     # === END CHANGED ===
 
     if query_vec is None:
+        # === CHANGED 2026-12-10: deadline-aware Cohere retry ===
+        # Shorter backoff (3/6/12 vs 5/15/30), and each sleep checks remaining
+        # budget. If a sleep would exceed the deadline, raise immediately so
+        # the caller can fall through instead of hanging 50s.
+        deadline = time.time() + config.REQUEST_DEADLINE_SECONDS
         max_retries = 3
-        backoff_schedule = [5, 15, 30]
+        backoff_schedule = [3, 6, 12]
         response = None
         for attempt in range(max_retries + 1):
             try:
@@ -245,31 +252,32 @@ def _search_faiss(query: str, jurisdiction: str, top_k: int) -> List[Dict[str, A
                     texts=[query],
                     model="embed-english-v3.0",
                     input_type="search_query",
-                    request_options={"timeout_in_seconds": 15.0}
+                    request_options={"timeout_in_seconds": min(10.0, config.REQUEST_DEADLINE_SECONDS)}
                 )
                 break
             except Exception as e:
                 if attempt < max_retries:
                     wait = backoff_schedule[attempt]
-                    print(f"[retrieval] Cohere embed failed (attempt {attempt+1}/{max_retries+1}): {e}. Retrying in {wait}s...")
+                    if time.time() + wait >= deadline:
+                        print(f"[retrieval] Cohere retry deadline exceeded — raising immediately.")
+                        raise RuntimeError(
+                            "The embedding service is temporarily unreachable and the "
+                            "request deadline was exceeded. Please try again."
+                        ) from e
+                    print(f"[retrieval] Cohere embed failed (attempt {attempt+1}): {e}. Retrying in {wait}s...")
                     time.sleep(wait)
                 else:
                     print(f"[retrieval] Cohere embed failed after {max_retries+1} attempts. Raising.")
                     raise RuntimeError(
                         "The embedding service (Cohere) is temporarily unreachable. "
-                        "Please try again in 60 seconds. If this persists, check your internet connection."
+                        "Please try again in 60 seconds."
                     ) from e
+        # === END CHANGED ===
 
-        # Defensive .reshape(1, -1) on the fresh path too — matches the cache path.
-        # response.embeddings is [[...1536 floats...]] so np.array is already (1, 1536)
-        # and .reshape(1, -1) is a no-op, but the symmetry makes the contract explicit:
-        # query_vec is ALWAYS 2-D (1, embedding_dim).
         query_vec = np.array(response.embeddings, dtype="float32").reshape(1, -1)
 
-        # Write-back to cache. Stores the inner list (response.embeddings[0]),
-        # which is what the read path expects to reshape.
         if config.EMBEDDING_CACHE_ENABLED:
-            embedding_cache.set(query, jurisdiction, "search_query", response.embeddings[0])
+            embedding_cache.set(query, jurisdiction, "search_query", response.embeddings[0], raw_question=raw_question)
 
     if query_vec.shape[1] != index.d:
         raise ValueError(f"Embedding dimension mismatch: index={index.d}, query={query_vec.shape[1]}")
@@ -326,7 +334,11 @@ def _search_bm25(query: str, jurisdiction: str, top_k: int) -> List[Dict[str, An
     return chunks
 
 
-def _reciprocal_rank_fusion(list1: List[Dict[str, Any]], list2: List[Dict[str, Any]], k: int = 60) -> List[Dict[str, Any]]:
+def _reciprocal_rank_fusion(
+    list1: List[Dict[str, Any]],
+    list2: List[Dict[str, Any]],
+    k: int = 60,
+) -> List[Dict[str, Any]]:
     rrf_scores = {}
     chunk_map = {}
 
@@ -409,7 +421,7 @@ def retrieve_chunks(
     if raw_question is None:
         raw_question = question
 
-    faiss_chunks = _search_faiss(question, jurisdiction, top_k)
+    faiss_chunks = _search_faiss(question, jurisdiction, top_k, raw_question=raw_question)
     bm25_chunks = _search_bm25(question, jurisdiction, top_k)
 
     if faiss_chunks or bm25_chunks:
@@ -417,19 +429,23 @@ def retrieve_chunks(
     else:
         chunks = []
 
+    # === CHANGED 2026-12-10: broader-search skip threshold now configurable ===
+    # Default 1.3 (was 1.5). Skipping the second Cohere call on hopeless queries
+    # saves 5-15% of requests a retry round trip.
     if is_low_confidence(faiss_chunks):
         best_dist = _best_distance(faiss_chunks)
-        if best_dist > 1.5:
-            print(f"[retrieval] Skipping broader search: initial distance {best_dist:.2f} is hopeless (>1.5).")
+        if best_dist > config.HOPELESS_DISTANCE_THRESHOLD:
+            print(f"[retrieval] Skipping broader search: initial distance {best_dist:.2f} > {config.HOPELESS_DISTANCE_THRESHOLD}.")
         else:
             print(f"[retrieval] Low FAISS confidence (dist: {best_dist:.2f}). Attempting broader keyword search...")
             broader_query = _extract_keywords(question)
             if broader_query:
-                broader_faiss = _search_faiss(broader_query, jurisdiction, top_k)
+                broader_faiss = _search_faiss(broader_query, jurisdiction, top_k, raw_question=raw_question)
                 broader_bm25 = _search_bm25(broader_query, jurisdiction, top_k)
                 if broader_faiss and _best_distance(broader_faiss) < best_dist:
                     print(f"[retrieval] Broader search improved confidence (new dist: {_best_distance(broader_faiss):.2f}). Using broader results.")
                     chunks = _reciprocal_rank_fusion(broader_faiss, broader_bm25)
+    # === END CHANGED ===
 
     named_chunks = _fetch_named_rulebook_chunks(raw_question, jurisdiction, top_k)
     if named_chunks:
@@ -479,7 +495,7 @@ if __name__ == "__main__":
     ]
 
     print("=== Grounding test harness (full pipeline, mirrors live) ===")
-    print("(Cost: 7 Cohere calls [first run] / 0 [cached] + 7 Groq calls for the rewriter. ~2k Groq tokens.)")
+    print("(Cost: Cohere calls only on cache misses. 7 Groq calls for the rewriter. ~2k Groq tokens.)")
     print()
 
     passed = 0

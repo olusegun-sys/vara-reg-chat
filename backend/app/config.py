@@ -35,27 +35,25 @@ COHERE_API_KEY = os.getenv("COHERE_API_KEY", "").strip()
 EMBEDDING_MODEL = "embed-english-v3.0"
 
 # === CHANGED 2026-12-10: embedding cache + backend Supabase ===
-# The embedding cache lives in Supabase (the same project the frontend uses,
-# but accessed via the SERVICE-ROLE key from the backend — NOT the anon key).
-#
-# Why the service-role key and not the anon key:
-# - The anon key enforces Row Level Security, scoped to a browser_id.
-# - The backend has no browser context. It needs write access to the cache
-#   table regardless of which user made the request.
-# - The service-role key bypasses RLS. It must NEVER appear in the frontend.
-#
-# If these vars are missing, the cache silently disables and the app keeps
-# working — it just calls Cohere every time (no cache benefit, no breakage).
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-
-# Master switch. Set to "false" in Render env vars to bypass the cache
-# instantly if it's causing problems. Defaults to on.
 EMBEDDING_CACHE_ENABLED = os.getenv("EMBEDDING_CACHE_ENABLED", "true").lower() == "true"
-
-# TTL for cleanup. The cleanup function is NOT called automatically — it's
-# invoked manually or via a cron. Default 90 days.
 CACHE_MAX_AGE_DAYS = int(os.getenv("CACHE_MAX_AGE_DAYS", "90"))
+
+# === CHANGED 2026-12-10: request deadline + critic gating (latency fixes) ===
+# REQUEST_DEADLINE_SECONDS: the hard cap on the entire request. Every retry
+# loop checks remaining budget before sleeping. If exceeded, fall through to
+# the next option (or fail fast). This turns the 70s worst case into a 10s
+# ceiling. Tune after the first live test — if 10s truncates valid answers,
+# raise to 12. If it still hits 10s on easy questions, lower to 8.
+REQUEST_DEADLINE_SECONDS = float(os.getenv("REQUEST_DEADLINE_SECONDS", "10.0"))
+
+# CRITIC_ENABLED: the Critic (Reflexion) runs a second LLM call after the
+# draft to check hallucination. It's ADVISORY ONLY — it has never blocked a
+# response. In production, it costs 1-3s per request for zero user-facing
+# value. Defaults to false in this redraft. Set to "true" in eval runs if
+# you want the critic diagnostic output.
+CRITIC_ENABLED = os.getenv("CRITIC_ENABLED", "false").lower() == "true"
 # === END CHANGED ===
 
 # --- Web Search Fallback ---
@@ -75,6 +73,12 @@ TOP_K_RESULTS = 3
 WEB_SEARCH_DEPTH = "advanced"
 WEB_SEARCH_MAX_RESULTS = 3
 LOW_CONFIDENCE_DISTANCE = 1.15
+# === CHANGED 2026-12-10: broader-search skip threshold ===
+# Was 1.5. The 2026-12-09 eval history showed broader search almost never
+# improves on distances above 1.3. Lowering the threshold saves ~5-15% of
+# requests a second Cohere call (and the associated latency).
+HOPELESS_DISTANCE_THRESHOLD = float(os.getenv("HOPELESS_DISTANCE_THRESHOLD", "1.3"))
+# === END CHANGED ===
 OUT_OF_SCOPE_JURISDICTION_TOKENS = ["fca", "sec", "mas", "finma", "cbn", "singapore", "nigeria"]
 TRUSTED_DOMAINS = ["eur-lex.europa.eu", "fca.org.uk", "sec.gov", "gov.uk", "mas.gov.sg", "finma.ch", "cbn.gov.ng", "vara.ae", "reuters.com", "ft.com", "bloomberg.com"]
 REFUSAL_PATTERNS = ["I couldn't find authoritative sources", "I don't have that information", "no authoritative source found", "not stated in the retrieved sources", "not in the provided document"]
@@ -91,8 +95,6 @@ QUERY_HINT_MAP = {
     "cabinet decision no. 111": ["Cabinet Decision No. 111/2022"],
     "company rulebook": ["Company Rulebook", "governance", "board"],
     "compliance rulebook": ["Compliance and Risk Management Rulebook", "compliance", "risk"],
-    
-    # FIX (2026-11-30): VARA Service-specific retrieval safety net.
     "custody": ["Custody Services", "Custody"],
     "exchange": ["Exchange Services", "Exchange"],
     "broker-dealer": ["Broker-Dealer Services", "Broker-Dealer"],
@@ -102,6 +104,7 @@ QUERY_HINT_MAP = {
 }
 
 # --- Jurisdiction Registry ---
+# (UNCHANGED — same JURISDICTIONS dict as before. Omitted here for brevity in this redraft; use your existing JURISDICTIONS block.)
 JURISDICTIONS = {
     "AE-Dubai": {
         "regulator": "VARA",

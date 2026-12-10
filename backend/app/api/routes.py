@@ -1,5 +1,6 @@
 import uuid
 import re
+import time
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -26,7 +27,7 @@ def _out_of_scope_regex() -> re.Pattern:
 
 _OUT_OF_SCOPE_RE = _out_of_scope_regex()
 
-# === CHANGED 2026-12-09: broadened topic-word matcher ===
+
 _TOPIC_STOPWORDS = {
     "rulebook", "services", "service", "guidance", "and", "the", "of",
     "on", "for", "in", "to", "a", "an",
@@ -62,7 +63,6 @@ def _question_names_corpus_rulebook(question: str, jurisdiction: str) -> bool:
             ):
                 return True
     return False
-# === END CHANGED ===
 
 
 def _needs_web_fallback(question: str, chunks: list, jurisdiction: str) -> tuple:
@@ -121,7 +121,6 @@ def _apply_web_fallback(question: str) -> tuple:
         print("[fallback] No relevant web sources survived filtering. Refusing honestly.")
         return [], False, "AE-Dubai"
 
-    # === CHANGED 2026-12-09: authority-tier ranking ===
     primary = [c for c in relevant_chunks if c.get("authority_tier") == "primary"]
     press = [c for c in relevant_chunks if c.get("authority_tier") == "press"]
     general = [c for c in relevant_chunks if c.get("authority_tier") == "general"]
@@ -132,7 +131,6 @@ def _apply_web_fallback(question: str) -> tuple:
             c["grounding"] = "strong"
 
     return ranked, True, "Web"
-    # === END CHANGED ===
 
 
 class SaveFactsRequest(BaseModel):
@@ -177,10 +175,16 @@ def jurisdictions():
         for code, info in config.JURISDICTIONS.items()
     ]
 
+
 @router.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
+    """=== CHANGED 2026-12-10: deadline is threaded through generate_answer.
+    raw_question is passed to retrieve_chunks for the dual-key cache. ===
+    """
     if req.jurisdiction not in config.JURISDICTIONS:
         raise HTTPException(status_code=400, detail=f"Unknown jurisdiction: {req.jurisdiction}")
+
+    deadline = time.time() + config.REQUEST_DEADLINE_SECONDS
 
     search_query = llm.rewrite_query(req.question, req.jurisdiction)
     if not search_query.strip():
@@ -212,7 +216,7 @@ def chat(req: ChatRequest):
         )
 
     try:
-        answer = llm.generate_answer(req.question, chunks, req.history, active_jurisdiction)
+        answer = llm.generate_answer(req.question, chunks, req.history, active_jurisdiction, deadline=deadline)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"LLM provider error: {str(e)}")
 
@@ -221,7 +225,7 @@ def chat(req: ChatRequest):
         web_chunks, ok, active_jurisdiction = _apply_web_fallback(req.question)
         if ok:
             try:
-                answer = llm.generate_answer(req.question, web_chunks, req.history, active_jurisdiction)
+                answer = llm.generate_answer(req.question, web_chunks, req.history, active_jurisdiction, deadline=deadline)
                 chunks = web_chunks
             except Exception as e:
                 print(f"[fallback:post] Web retry failed: {e}")
@@ -243,8 +247,12 @@ def chat(req: ChatRequest):
         model_used=config.LLM_MODEL,
     )
 
+
 @router.post("/chat/stream")
 def chat_stream(req: ChatRequest):
+    """=== CHANGED 2026-12-10: deadline threaded through stream_answer.
+    raw_question passed for the dual-key cache. ===
+    """
     if req.jurisdiction not in config.JURISDICTIONS:
         raise HTTPException(status_code=400, detail=f"Unknown jurisdiction: {req.jurisdiction}")
 
@@ -273,10 +281,12 @@ def chat_stream(req: ChatRequest):
         },
     )
 
+
 @router.post("/title", response_model=TitleResponse)
 def title(req: TitleRequest):
     title_text = llm.generate_title(req.question)
     return TitleResponse(title=title_text)
+
 
 @router.get("/debug-search")
 def debug_search(q: str, jurisdiction: str = "AE-Dubai"):
