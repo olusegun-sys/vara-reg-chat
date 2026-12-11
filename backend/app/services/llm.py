@@ -7,8 +7,9 @@ from openai import OpenAI
 from google import genai
 from google.genai import types as genai_types
 from app import config
+from app.services import answer_cache  # === CHANGED 2026-12-11 ===
 
-# === CHANGED 2026-12-06: dynamic max_tokens based on grounding ===
+# === dynamic max_tokens by grounding ===
 _MAX_TOKENS_BY_GROUNDING = {
     "ungrounded": 500,
     "weak":       1500,
@@ -18,9 +19,9 @@ _MAX_TOKENS_BY_GROUNDING = {
 
 def _select_max_tokens(grounding: str) -> int:
     return _MAX_TOKENS_BY_GROUNDING.get(grounding, config.LLM_MAX_TOKENS)
-# === END CHANGED ===
 
-# === CHANGED 2026-12-09: 429-aware retry helpers ===
+
+# === 429-aware retry helpers ===
 def _is_rate_limit_error(exc: Exception) -> bool:
     s = str(exc).lower()
     return (
@@ -34,7 +35,7 @@ def _is_transient_error(exc: Exception) -> bool:
         "timeout" in s or "timed out" in s or "connection" in s
         or "temporary" in s or "502" in s or "503" in s or "504" in s
     )
-# === END CHANGED ===
+
 
 SYSTEM_PROMPT = """You are a regulatory compliance research assistant. You are not a lawyer. You do not give legal advice. You answer using the retrieved document excerpts provided in each query.
 TONE & CONVERSATIONAL SYNTHESIS
@@ -204,27 +205,17 @@ def _build_user_message(question: str, chunks: List[Dict[str, Any]], jurisdictio
     context = _build_context(chunks)
     header = f"JURISDICTION: {jurisdiction}\n\n" if jurisdiction else ""
     grounding = chunks[0].get("grounding", "unknown") if chunks else "unknown"
-
     first_doc = chunks[0].get("document", "Unknown") if chunks else "Unknown"
     print(f"[DIAG] Jurisdiction Header: '{jurisdiction}' | First Source Doc: '{first_doc}'")
-
     return f"{header}GROUNDING: {grounding}\n\nCONTEXT:\n{context}\n\nQUESTION: {question}"
 
 
 def _get_client() -> OpenAI:
-    return OpenAI(
-        api_key=config.LLM_API_KEY,
-        base_url=config.LLM_BASE_URL,
-        timeout=10.0,
-    )
+    return OpenAI(api_key=config.LLM_API_KEY, base_url=config.LLM_BASE_URL, timeout=10.0)
 
 
 def _get_backup_client() -> OpenAI:
-    return OpenAI(
-        api_key=config.BACKUP_LLM_API_KEY,
-        base_url=config.BACKUP_LLM_BASE_URL,
-        timeout=10.0,
-    )
+    return OpenAI(api_key=config.BACKUP_LLM_API_KEY, base_url=config.BACKUP_LLM_BASE_URL, timeout=10.0)
 
 
 def _get_gemini_client():
@@ -299,10 +290,8 @@ def generate_answer(
     jurisdiction: str = "",
     deadline: float = None,
 ) -> str:
-    """=== CHANGED 2026-12-10: accepts a deadline. Each tier's retry
-    checks remaining budget before sleeping. If budget is exhausted, skip
-    to the next tier instead of retrying the current one. ===
-    """
+    """Uncached generation. Retries respect the deadline. Callers that want
+    caching should use generate_answer_with_cache instead."""
     if not chunks:
         return "I couldn't find authoritative sources..."
 
@@ -424,16 +413,58 @@ def generate_answer(
     raise RuntimeError("All AI providers are currently unavailable. Please wait 60 seconds and try again.")
 
 
+# === CHANGED 2026-12-11: cache-aware wrapper ===
+def generate_answer_with_cache(
+    question: str,
+    chunks: List[Dict[str, Any]],
+    history: List[Dict[str, str]] = None,
+    jurisdiction: str = "",
+    deadline: float = None,
+    raw_question: str = None,
+) -> tuple:
+    """Returns (answer: str, sources: list[dict], was_cached: bool).
+
+    If ANSWER_CACHE_ENABLED and raw_question is provided:
+      - Try cache read first. On hit, return immediately.
+      - On miss, generate, then write to cache.
+    Otherwise, generate without touching the cache.
+    """
+    if not chunks:
+        return "I couldn't find authoritative sources...", [], False
+
+    answer_key = None
+    if config.ANSWER_CACHE_ENABLED and raw_question:
+        answer_key = answer_cache.make_key(raw_question, jurisdiction, history)
+        cached = answer_cache.get(answer_key)
+        if cached is not None:
+            return cached["answer"], cached.get("sources") or [], True
+
+    answer = generate_answer(question, chunks, history, jurisdiction, deadline)
+
+    sources = [
+        {
+            "page": c["page"],
+            "section": c["section"],
+            "document": c["document"],
+            "source_url": c.get("source_url", ""),
+        }
+        for c in chunks
+    ]
+
+    if answer_key:
+        answer_cache.set(answer_key, answer, sources)
+
+    return answer, sources, False
+# === END CHANGED ===
+
+
 def stream_answer(
     question: str,
     chunks: List[Dict[str, Any]],
     history: List[Dict[str, str]] = None,
     jurisdiction: str = "",
+    cache_write_callback=None,  # === CHANGED 2026-12-11 ===
 ):
-    """=== CHANGED 2026-12-10: stream the draft AS SOON AS it's generated,
-    THEN run the critic (if enabled). Saves 1-3s of first-token latency.
-    The critic result is emitted as a `critic` event at the end. ===
-    """
     if not chunks:
         chunks = [{"page": 1, "section": "No Context", "document": "No Context", "text": "No context.", "grounding": "weak"}]
 
@@ -468,6 +499,12 @@ def stream_answer(
 
     if "couldn't find authoritative" in draft or "don't have that information" in draft:
         yield f"data: {json.dumps({'type': 'text', 'text': draft})}\n\n"
+        # Also cache refusals — they're valid responses for the same question.
+        if cache_write_callback is not None:
+            try:
+                cache_write_callback(draft, sources_data)
+            except Exception as e:
+                print(f"[stream] cache_write_callback failed (non-fatal): {e}")
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
         return
 
@@ -485,6 +522,14 @@ def stream_answer(
             print(f"[stream] Critic {'PASS' if is_safe else 'FAIL'} (advisory, already streamed)")
         except Exception as e:
             print(f"[stream] critic_check failed: {e}")
+
+    # === CHANGED 2026-12-11: write to answer cache before done ===
+    if cache_write_callback is not None:
+        try:
+            cache_write_callback(draft, sources_data)
+        except Exception as e:
+            print(f"[stream] cache_write_callback failed (non-fatal): {e}")
+    # === END CHANGED ===
 
     yield f"data: {json.dumps({'type': 'done'})}\n\n"
 

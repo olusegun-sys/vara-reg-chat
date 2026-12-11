@@ -1,6 +1,7 @@
 import uuid
 import re
 import time
+import json  # === CHANGED 2026-12-11: for cache-hit stream events ===
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -14,9 +15,11 @@ from app.models.schemas import (
     TitleResponse,
 )
 from app.services import retrieval, llm, memory, web_search
+from app.services import answer_cache  # === CHANGED 2026-12-11 ===
 from app import config
 
 router = APIRouter()
+
 
 def _out_of_scope_regex() -> re.Pattern:
     tokens = config.OUT_OF_SCOPE_JURISDICTION_TOKENS
@@ -178,9 +181,6 @@ def jurisdictions():
 
 @router.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
-    """=== CHANGED 2026-12-10: deadline is threaded through generate_answer.
-    raw_question is passed to retrieve_chunks for the dual-key cache. ===
-    """
     if req.jurisdiction not in config.JURISDICTIONS:
         raise HTTPException(status_code=400, detail=f"Unknown jurisdiction: {req.jurisdiction}")
 
@@ -216,28 +216,34 @@ def chat(req: ChatRequest):
         )
 
     try:
-        answer = llm.generate_answer(req.question, chunks, req.history, active_jurisdiction, deadline=deadline)
+        answer, sources_dicts, was_cached = llm.generate_answer_with_cache(
+            req.question, chunks, req.history, active_jurisdiction,
+            deadline=deadline, raw_question=req.question,
+        )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"LLM provider error: {str(e)}")
 
-    if not should_fallback and _answer_refused(answer):
+    if not should_fallback and not was_cached and _answer_refused(answer):
         print("[fallback:post] LLM refused; retrying with web search.")
         web_chunks, ok, active_jurisdiction = _apply_web_fallback(req.question)
         if ok:
             try:
-                answer = llm.generate_answer(req.question, web_chunks, req.history, active_jurisdiction, deadline=deadline)
+                answer, sources_dicts, _ = llm.generate_answer_with_cache(
+                    req.question, web_chunks, req.history, active_jurisdiction,
+                    deadline=deadline, raw_question=req.question,
+                )
                 chunks = web_chunks
             except Exception as e:
                 print(f"[fallback:post] Web retry failed: {e}")
 
     sources = [
         SourceReference(
-            page=c["page"],
-            section=c["section"],
-            document=c["document"],
-            source_url=c.get("source_url", ""),
+            page=s["page"],
+            section=s["section"],
+            document=s["document"],
+            source_url=s.get("source_url", ""),
         )
-        for c in chunks
+        for s in sources_dicts
     ]
 
     return ChatResponse(
@@ -250,9 +256,6 @@ def chat(req: ChatRequest):
 
 @router.post("/chat/stream")
 def chat_stream(req: ChatRequest):
-    """=== CHANGED 2026-12-10: deadline threaded through stream_answer.
-    raw_question passed for the dual-key cache. ===
-    """
     if req.jurisdiction not in config.JURISDICTIONS:
         raise HTTPException(status_code=400, detail=f"Unknown jurisdiction: {req.jurisdiction}")
 
@@ -271,8 +274,46 @@ def chat_stream(req: ChatRequest):
         print(f"[fallback:pre] {reason}. Triggering web search.")
         chunks, ok, active_jurisdiction = _apply_web_fallback(req.question)
 
+    # === CHANGED 2026-12-11: instant cached stream on hit ===
+    if config.ANSWER_CACHE_ENABLED and req.question:
+        answer_key = answer_cache.make_key(req.question, active_jurisdiction, req.history)
+        cached = answer_cache.get(answer_key)
+        if cached is not None:
+            print(f"[answer_cache] HIT (stream, instant) for key={answer_key[:12]}...")
+            cached_answer = cached["answer"]
+            cached_sources = cached.get("sources") or []
+
+            def _cached_stream():
+                if cached_sources:
+                    yield f"data: {json.dumps({'type': 'sources', 'sources': cached_sources})}\n\n"
+                chunk_size = 200
+                for i in range(0, len(cached_answer), chunk_size):
+                    chunk = cached_answer[i:i + chunk_size]
+                    yield f"data: {json.dumps({'type': 'text', 'text': chunk})}\n\n"
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+            return StreamingResponse(
+                _cached_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+    # === END CHANGED ===
+
+    # Miss: stream normally, write to cache at the end
+    def _cache_write_cb(final_answer, final_sources):
+        if config.ANSWER_CACHE_ENABLED and req.question:
+            key = answer_cache.make_key(req.question, active_jurisdiction, req.history)
+            answer_cache.set(key, final_answer, final_sources)
+
     return StreamingResponse(
-        llm.stream_answer(req.question, chunks, req.history, active_jurisdiction),
+        llm.stream_answer(
+            req.question, chunks, req.history, active_jurisdiction,
+            cache_write_callback=_cache_write_cb,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
