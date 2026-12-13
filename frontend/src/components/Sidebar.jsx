@@ -1,11 +1,7 @@
-import { useState, useEffect, useRef } from "react"; // useRef added for click-outside detection
+import { useState, useEffect, useRef, useLayoutEffect } from "react";
 
 // Delete confirmation modal — matches the app's near-black palette.
-// Why a custom modal (not window.confirm): native browser confirm looks like
-// an alert, not a professional app. Terry's clients will see this. This modal
-// is styled, keyboard-accessible, and has an explicit destructive button.
 function DeleteConfirmModal({ isOpen, onCancel, onConfirm }) {
-  // Close on Escape — the standard cancel gesture.
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e) => {
@@ -62,6 +58,11 @@ function DeleteConfirmModal({ isOpen, onCancel, onConfirm }) {
   );
 }
 
+// === CHANGED 2026-12-13: menu geometry constants ===
+const MENU_HEIGHT = 156; // px — 3 items × 42px + ~12px padding + border
+const MENU_GAP = 6;      // px — matches the "-6px" offset in the position classes
+// === END CHANGED ===
+
 export default function Sidebar({ 
   sessions, 
   currentSessionId, 
@@ -73,13 +74,16 @@ export default function Sidebar({
   isOpen,
   onClose
 }) {
-  const [editingId, setEditingId] = useState(null); // which session is being renamed (null = none)
-  const [editTitle, setEditTitle] = useState(""); // the in-progress rename text
-  // Which session's action menu is open (null = none). Single menu at a time.
+  const [editingId, setEditingId] = useState(null);
+  const [editTitle, setEditTitle] = useState("");
   const [menuOpenId, setMenuOpenId] = useState(null);
-  // Which session is pending deletion confirmation (null = none).
   const [deleteConfirmId, setDeleteConfirmId] = useState(null);
-  // Ref to the scrollable list container — used to detect clicks outside any menu.
+
+  // === CHANGED 2026-12-13: menu direction + trigger refs ===
+  const [menuDirection, setMenuDirection] = useState("down"); // "down" | "up"
+  const triggerRefs = useRef({}); // per-session trigger refs for measurement
+  // === END CHANGED ===
+
   const menuContainerRef = useRef(null);
 
   const sortedSessions = [...sessions].sort((a, b) => {
@@ -89,13 +93,9 @@ export default function Sidebar({
   });
 
   // Close the popover on any outside click or Escape press.
-  // Why: on mobile there's no "hover off" — the user needs an explicit dismiss.
-  // We listen at the document level so tapping anywhere closes the menu.
   useEffect(() => {
-    if (menuOpenId === null) return; // nothing open — no listeners needed
+    if (menuOpenId === null) return;
     const onDocClick = (e) => {
-      // If the click is inside the menu container, let the button handle it.
-      // We use a data-attribute check so we don't have to track per-row refs.
       if (e.target.closest('[data-session-menu]')) return;
       setMenuOpenId(null);
     };
@@ -112,23 +112,60 @@ export default function Sidebar({
     };
   }, [menuOpenId]);
 
+  // === CHANGED 2026-12-13: compute menu direction from available space ===
+  // If the trigger is near the bottom of the scrollable container, opening the
+  // menu downward would clip it. Open upward instead. Uses getBoundingClientRect
+  // so scroll position, transforms, and layout shifts are accounted for.
+  useLayoutEffect(() => {
+    if (menuOpenId === null) return;
+    const trigger = triggerRefs.current[menuOpenId];
+    const container = menuContainerRef.current;
+    if (!trigger || !container) {
+      setMenuDirection("down");
+      return;
+    }
+    const triggerRect = trigger.getBoundingClientRect();
+    const containerRect = container.getBoundingClientRect();
+    const spaceBelow = containerRect.bottom - triggerRect.bottom;
+    const spaceAbove = triggerRect.top - containerRect.top;
+
+    if (spaceBelow >= MENU_HEIGHT + MENU_GAP) {
+      setMenuDirection("down");
+    } else if (spaceAbove >= MENU_HEIGHT + MENU_GAP) {
+      setMenuDirection("up");
+    } else {
+      setMenuDirection(spaceAbove > spaceBelow ? "up" : "down");
+    }
+  }, [menuOpenId]);
+
+  // Close popover on scroll — the menu is absolutely positioned relative to the
+  // row, so scrolling the container detaches it from the visual alignment.
+  useEffect(() => {
+    if (menuOpenId === null) return;
+    const container = menuContainerRef.current;
+    if (!container) return;
+    const onScroll = () => setMenuOpenId(null);
+    container.addEventListener("scroll", onScroll, { passive: true });
+    return () => container.removeEventListener("scroll", onScroll);
+  }, [menuOpenId]);
+  // === END CHANGED ===
+
   const handleEditSubmit = (id) => {
     if (editTitle.trim()) {
-      onRename(id, editTitle.trim()); // persist the new title via parent callback
+      onRename(id, editTitle.trim());
     }
-    setEditingId(null); // exit edit mode regardless of save/cancel
+    setEditingId(null);
   };
 
   const handleConfirmDelete = () => {
     if (deleteConfirmId) {
-      onDelete(deleteConfirmId); // fire the delete via parent callback
+      onDelete(deleteConfirmId);
     }
-    setDeleteConfirmId(null); // close the modal after action
+    setDeleteConfirmId(null);
   };
 
   return (
     <>
-      {/* Mobile Overlay */}
       {isOpen && (
         <div 
           className="fixed inset-0 bg-black/50 z-40 md:hidden" 
@@ -136,7 +173,6 @@ export default function Sidebar({
         />
       )}
 
-      {/* Sidebar Container */}
       <div className={`
         fixed inset-y-0 left-0 z-50 w-64 bg-luxury text-slate-300 flex flex-col h-full border-r border-slate-800 
         transform transition-transform duration-300 ease-in-out md:relative md:translate-x-0
@@ -182,14 +218,13 @@ export default function Sidebar({
                 </button>
               )}
 
-              {/* Three-dot trigger — always visible, works on touch.
-                  Why always visible: hover doesn't exist on mobile. Discoverability > tidiness. */}
               {!editingId && (
                 <button
+                  ref={(el) => { if (el) triggerRefs.current[session.id] = el; }}   // === CHANGED 2026-12-13 ===
                   data-session-menu
                   onClick={(e) => {
-                    e.stopPropagation(); // don't select the session when opening the menu
-                    setMenuOpenId(menuOpenId === session.id ? null : session.id); // toggle; opening another closes this one
+                    e.stopPropagation();
+                    setMenuOpenId(menuOpenId === session.id ? null : session.id);
                   }}
                   className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-500 hover:text-white hover:bg-slate-800 transition-colors"
                   aria-label="Session actions"
@@ -204,17 +239,20 @@ export default function Sidebar({
                 </button>
               )}
 
-              {/* Popover menu — rendered only for the open session, right-aligned under the trigger. */}
               {menuOpenId === session.id && (
                 <div
                   data-session-menu
                   role="menu"
-                  className="absolute right-1 top-[calc(100%-6px)] z-30 w-36 bg-[#12141B] border border-slate-700 rounded-lg shadow-xl py-1 animate-fade-in"
-                  onClick={(e) => e.stopPropagation()} // clicks inside the menu must not bubble to the row
+                  className={`absolute right-1 z-30 w-36 bg-[#12141B] border border-slate-700 rounded-lg shadow-xl py-1 animate-fade-in ${
+                    menuDirection === "up"
+                      ? "bottom-[calc(100%-6px)]"   // === CHANGED 2026-12-13 ===
+                      : "top-[calc(100%-6px)]"      // === CHANGED 2026-12-13 ===
+                  }`}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   <button
                     role="menuitem"
-                    onClick={() => { onTogglePin(session.id); setMenuOpenId(null); }} // pin/unpin then close
+                    onClick={() => { onTogglePin(session.id); setMenuOpenId(null); }}
                     className="w-full flex items-center gap-2 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
                   >
                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-3.5 h-3.5">
@@ -225,7 +263,7 @@ export default function Sidebar({
 
                   <button
                     role="menuitem"
-                    onClick={() => { setEditingId(session.id); setEditTitle(session.title); setMenuOpenId(null); }} // enter rename mode, close menu
+                    onClick={() => { setEditingId(session.id); setEditTitle(session.title); setMenuOpenId(null); }}
                     className="w-full flex items-center gap-2 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
                   >
                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-3.5 h-3.5">
@@ -236,7 +274,7 @@ export default function Sidebar({
 
                   <button
                     role="menuitem"
-                    onClick={() => { setDeleteConfirmId(session.id); setMenuOpenId(null); }} // open delete modal, close menu
+                    onClick={() => { setDeleteConfirmId(session.id); setMenuOpenId(null); }}
                     className="w-full flex items-center gap-2 px-3 py-2 text-sm text-red-400 hover:bg-red-500/10 hover:text-red-300 transition-colors"
                   >
                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-3.5 h-3.5">
