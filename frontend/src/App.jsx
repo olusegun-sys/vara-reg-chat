@@ -16,9 +16,8 @@ const RECENT_WINDOW = 8;
 const SESSION_STORAGE_KEY = "vara_current_session_id";
 const JURISDICTION_STORAGE_KEY = "vara_selected_jurisdiction";
 
-// Draft keys
 const DRAFT_KEY_PREFIX = "vara_draft_";
-const DRAFT_NEW_KEY = "vara_draft_new"; // Use sessionStorage for "New Chat" drafts
+const DRAFT_NEW_KEY = "vara_draft_new";
 
 export default function App() {
   const [jurisdictions, setJurisdictions] = useState([]);
@@ -45,7 +44,6 @@ export default function App() {
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
-  // State for the Source Drawer
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSources, setActiveSources] = useState([]);
 
@@ -53,15 +51,12 @@ export default function App() {
   const skipNextFetchRef = useRef(false);
   const sendingInProgressRef = useRef(false);
 
-  // --- Load draft when switching sessions ---
   useEffect(() => {
     try {
       if (currentSessionId) {
-        // Load from localStorage for existing sessions
         const savedDraft = localStorage.getItem(`${DRAFT_KEY_PREFIX}${currentSessionId}`);
         setInputValue(savedDraft || "");
       } else {
-        // Load from sessionStorage for "New Chat" (survives refresh, but not new tab)
         const savedDraft = sessionStorage.getItem(DRAFT_NEW_KEY);
         setInputValue(savedDraft || "");
       }
@@ -70,7 +65,6 @@ export default function App() {
     }
   }, [currentSessionId]);
 
-  // --- Save draft as user types ---
   useEffect(() => {
     try {
       if (currentSessionId) {
@@ -178,14 +172,13 @@ export default function App() {
     setInputValue("");
     setSourceDrawerOpen(false);
     try {
-      sessionStorage.removeItem(DRAFT_NEW_KEY); // Clear new chat draft explicitly
+      sessionStorage.removeItem(DRAFT_NEW_KEY);
     } catch {}
   };
 
   const handleSelectSession = (id) => {
     setCurrentSessionId(id);
     setSourceDrawerOpen(false);
-    // Draft loading is handled by the useEffect on currentSessionId
   };
 
   const handleRename = async (id, newTitle) => {
@@ -200,7 +193,7 @@ export default function App() {
     }
     await deleteSession(id);
     try {
-      localStorage.removeItem(`${DRAFT_KEY_PREFIX}${id}`); // Clean up draft for deleted session
+      localStorage.removeItem(`${DRAFT_KEY_PREFIX}${id}`);
     } catch {}
   };
 
@@ -228,13 +221,33 @@ export default function App() {
     setSourceDrawerOpen(true);
   };
 
+  // === CHANGED 2026-12-14: dedupe title with date suffix ===
+  // When generating a title for a new session, if an identical title already
+  // exists in the sidebar, append a short date suffix so the user can
+  // distinguish between multiple sessions asking the same question.
+  const dedupeTitle = (title) => {
+    const baseTitle = (title || "").trim() || "New Conversation";
+    const existingTitles = new Set(sessions.map(s => (s.title || "").trim()));
+    if (!existingTitles.has(baseTitle)) {
+      return baseTitle;
+    }
+    const dateSuffix = new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+    let candidate = `${baseTitle} · ${dateSuffix}`;
+    let counter = 2;
+    while (existingTitles.has(candidate)) {
+      candidate = `${baseTitle} · ${dateSuffix} (${counter})`;
+      counter += 1;
+    }
+    return candidate;
+  };
+  // === END CHANGED ===
+
   const handleSend = useCallback(async () => {
     const question = inputValue.trim();
     if (!question || isSending || !selectedJurisdiction) return;
 
     sendingInProgressRef.current = true;
 
-    // Clear draft when sending
     try {
       if (currentSessionId) {
         localStorage.removeItem(`${DRAFT_KEY_PREFIX}${currentSessionId}`);
@@ -267,7 +280,10 @@ export default function App() {
 
     if (messages.length === 0) {
       generateChatTitle(question).then(newTitle => {
-        const safeTitle = newTitle || (question.slice(0, 30) + (question.length > 30 ? "..." : ""));
+        // === CHANGED 2026-12-14: dedupe against existing titles ===
+        const baseTitle = newTitle || (question.slice(0, 30) + (question.length > 30 ? "..." : ""));
+        const safeTitle = dedupeTitle(baseTitle);
+        // === END CHANGED ===
         setSessions(prev => prev.map(s => s.id === activeSessionId ? { ...s, title: safeTitle } : s));
         updateSessionTitle(activeSessionId, safeTitle).catch(err => 
           console.warn("[app] Title update failed:", err)
@@ -356,7 +372,7 @@ export default function App() {
       sendingInProgressRef.current = false;
       setIsSending(false);
     }
-  }, [inputValue, isSending, selectedJurisdiction, currentSessionId, messages]);
+  }, [inputValue, isSending, selectedJurisdiction, currentSessionId, messages, sessions]);
 
   return (
     <div className="h-full flex bg-luxury font-sans">

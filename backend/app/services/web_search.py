@@ -2,18 +2,11 @@ import json
 import httpx
 import re
 from typing import List, Dict, Any
+from urllib.parse import urlparse
 from tavily import TavilyClient
 from app import config
 
 
-# === CHANGED 2026-12-13: domain blocklist ===
-# These domains should NEVER appear in a compliance answer. Either they are
-# user-generated content (social media), self-publishing platforms, marketing
-# SEO farms, or secondary crypto press that isn't a primary regulator source.
-# The blocklist is checked against the URL substring, so "facebook.com" matches
-# "www.facebook.com", "m.facebook.com", and "facebook.com/anything".
-#
-# Add to this list as new garbage sources appear. It's a growing defensive list.
 BLOCKED_DOMAINS = [
     # Social / user-generated content
     "facebook.com", "twitter.com", "x.com", "reddit.com", "quora.com",
@@ -22,30 +15,22 @@ BLOCKED_DOMAINS = [
     "medium.com", "substack.com", "blogspot.com", "wordpress.com",
     # Video / audio platforms
     "youtube.com", "vimeo.com", "podcasts.apple.com", "spotify.com",
-    # Marketing / SEO blog farms (add as you find them)
+    # Marketing / SEO blog farms
     "thekopinotes.com", "cobo.com", "statebay.com",
-    # Secondary crypto press (not primary regulatory sources)
+    # Secondary crypto press
     "cryptonews.com", "cryptopotato.com", "cointelegraph.com", "coindesk.com",
-    # Wikipedia — encyclopedic, not regulatory
+    # Wikipedia
     "wikipedia.org",
 ]
 
-# === CHANGED 2026-12-13: extended stopwords ===
-# Words that should NOT count toward the relevance match. Intensifiers ("exact",
-# "specific") appear in almost every question and match random content. Generic
-# regulatory terms ("compliance", "regulation") appear in every compliance
-# article and don't discriminate between topics.
 EXTRA_STOPWORDS = {
     "exact", "exactly", "specific", "specifically", "certain", "certainly",
     "precise", "precisely", "actually", "really", "just", "only",
     "compliance", "regulatory", "regulation", "regulations",
 }
-# === END CHANGED ===
 
 
 def _is_blocked(url: str) -> bool:
-    """=== CHANGED 2026-12-13 ===
-    Return True if the URL contains any blocked domain substring."""
     if not url:
         return True
     url_lower = url.lower()
@@ -53,12 +38,10 @@ def _is_blocked(url: str) -> bool:
 
 
 def _is_trusted(url: str) -> bool:
-    """Accept non-empty URLs that aren't on the blocklist."""
     return bool(url) and not _is_blocked(url)
 
 
 def _get_tier(url: str) -> str:
-    """Classify the source as primary, press, or general."""
     if not url:
         return "general"
     primary = ["eur-lex", "fca.org.uk", "sec.gov", "gov.uk", "mas.gov.sg", "finma.ch", "cbn.gov.ng", "vara.ae"]
@@ -70,12 +53,35 @@ def _get_tier(url: str) -> str:
     return "general"
 
 
-def _is_relevant(question: str, title: str, content: str) -> bool:
-    """=== CHANGED 2026-12-13: added EXTRA_STOPWORDS to the filter ===
-    Requires at least 2 question keywords to appear in title+content.
-    EXTRA_STOPWORDS removes intensifiers and generic regulatory terms
-    that would match almost anything.
+# === CHANGED 2026-12-14: clean title fallback ===
+def _clean_title(raw_title: str, url: str) -> str:
+    """If Tavily/Serper returned a URL-shaped title (or an empty one), derive a
+    readable display title from the URL path. Prevents the Sources drawer from
+    showing 'https://www.fca.org.uk/publication/consultation/cp40.pdf' as the
+    document name.
     """
+    title = (raw_title or "").strip()
+    if title and not title.startswith("http"):
+        return title
+    if not url:
+        return "Web Source"
+    try:
+        path = urlparse(url).path or ""
+    except Exception:
+        return "Web Source"
+    leaf = path.split("/")[-1]
+    leaf = leaf.replace(".pdf", "").replace(".html", "").replace(".htm", "")
+    leaf = leaf.replace("-", " ").replace("_", " ").strip()
+    if not leaf:
+        return "Web Source"
+    # Title-case each word but keep short all-caps acronyms (FCA, SEC, MAS, FINMA)
+    words = leaf.split()
+    formatted = " ".join(w.upper() if len(w) <= 4 and w.isalpha() else w.title() for w in words)
+    return formatted or "Web Source"
+# === END CHANGED ===
+
+
+def _is_relevant(question: str, title: str, content: str) -> bool:
     stopwords = {
         "what", "is", "are", "the", "for", "a", "an", "of", "to", "in", "on",
         "by", "with", "how", "does", "do", "can", "could", "should", "would",
@@ -90,7 +96,7 @@ def _is_relevant(question: str, title: str, content: str) -> bool:
         and w.lower() not in EXTRA_STOPWORDS
     }
     if not question_words:
-        return True  # no distinctive keywords to check against, don't filter
+        return True
     result_text = (title + " " + content).lower()
     matches = sum(1 for w in question_words if w in result_text)
     return matches >= 2
@@ -115,7 +121,9 @@ def _search_tavily(query: str) -> List[Dict[str, Any]]:
                 print(f"[web_search] Skipping empty Tavily result: {url}")
                 continue
 
-            title = res.get("title", "Web Source")
+            # === CHANGED 2026-12-14: use _clean_title fallback ===
+            title = _clean_title(res.get("title"), url)
+            # === END CHANGED ===
             if not _is_relevant(query, title, content):
                 print(f"[web_search] Skipping irrelevant Tavily result: {url}")
                 continue
@@ -163,7 +171,9 @@ def _search_serper(query: str) -> List[Dict[str, Any]]:
                 print(f"[web_search] Skipping empty Serper result: {link}")
                 continue
 
-            title = res.get("title", "Web Source")
+            # === CHANGED 2026-12-14: use _clean_title fallback ===
+            title = _clean_title(res.get("title"), link)
+            # === END CHANGED ===
             if not _is_relevant(query, title, snippet):
                 print(f"[web_search] Skipping irrelevant Serper result: {link}")
                 continue
@@ -186,15 +196,6 @@ def _search_serper(query: str) -> List[Dict[str, Any]]:
 
 
 def search_web(query: str, max_results: int = 3) -> List[Dict[str, Any]]:
-    """=== CHANGED 2026-12-13: tier-based pre-ranking ===
-    Fetch from Tavily (then Serper if Tavily returns <2). Merge by URL dedup.
-    Then rank: primary sources first, press next, general only as a last
-    resort if fewer than 2 primary+press are available.
-
-    This means a question about an FCA consultation paper returns the actual
-    FCA PDF first, then press coverage — never a random blog that happened to
-    rank high in Tavily.
-    """
     print(f"[web_search] Searching for: {query}")
 
     tavily_results = _search_tavily(query)
@@ -218,22 +219,17 @@ def search_web(query: str, max_results: int = 3) -> List[Dict[str, Any]]:
         print("[web_search] No usable results found.")
         return []
 
-    # === CHANGED 2026-12-13: tier-based pre-ranking ===
+    # Tier-based pre-ranking
     primary = [r for r in merged if r["authority_tier"] == "primary"]
     press = [r for r in merged if r["authority_tier"] == "press"]
     general = [r for r in merged if r["authority_tier"] == "general"]
 
     ranked = primary + press
     if len(ranked) >= 2:
-        # Enough authoritative sources — ignore general-tier noise entirely.
         final = ranked[:max_results]
         print(f"[web_search] Returning {len(final)} results (primary={len(primary)}, press={len(press)}, general_used=0).")
     else:
-        # Not enough authoritative sources — pad with general.
-        # This preserves the ability to answer questions about niche topics
-        # where no regulator or press article covers it.
         final = (ranked + general)[:max_results]
         general_used = len(final) - len(ranked)
         print(f"[web_search] Returning {len(final)} results (primary={len(primary)}, press={len(press)}, general_used={general_used}).")
     return final
-    # === END CHANGED ===
