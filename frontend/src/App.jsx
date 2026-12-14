@@ -15,7 +15,6 @@ const SESSION_OPENING = 2;
 const RECENT_WINDOW = 8;
 const SESSION_STORAGE_KEY = "vara_current_session_id";
 const JURISDICTION_STORAGE_KEY = "vara_selected_jurisdiction";
-
 const DRAFT_KEY_PREFIX = "vara_draft_";
 const DRAFT_NEW_KEY = "vara_draft_new";
 
@@ -46,6 +45,9 @@ export default function App() {
 
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSources, setActiveSources] = useState([]);
+  // === CHANGED 2026-12-14: track selected source for scroll-to-source ===
+  const [selectedSourceIndex, setSelectedSourceIndex] = useState(null);
+  // === END CHANGED ===
 
   const justSentRef = useRef(false);
   const skipNextFetchRef = useRef(false);
@@ -219,12 +221,18 @@ export default function App() {
   const handleViewSources = (sources) => {
     setActiveSources(sources);
     setSourceDrawerOpen(true);
+    // === CHANGED 2026-12-14: reset selected source on manual open ===
+    setSelectedSourceIndex(null);
+    // === END CHANGED ===
   };
 
-  // === CHANGED 2026-12-14: dedupe title with date suffix ===
-  // When generating a title for a new session, if an identical title already
-  // exists in the sidebar, append a short date suffix so the user can
-  // distinguish between multiple sessions asking the same question.
+  // === CHANGED 2026-12-14: handle citation click ===
+  const handleCitationClick = (idx) => {
+    setSelectedSourceIndex(idx);
+    setSourceDrawerOpen(true);
+  };
+  // === END CHANGED ===
+
   const dedupeTitle = (title) => {
     const baseTitle = (title || "").trim() || "New Conversation";
     const existingTitles = new Set(sessions.map(s => (s.title || "").trim()));
@@ -240,7 +248,6 @@ export default function App() {
     }
     return candidate;
   };
-  // === END CHANGED ===
 
   const handleSend = useCallback(async () => {
     const question = inputValue.trim();
@@ -280,10 +287,8 @@ export default function App() {
 
     if (messages.length === 0) {
       generateChatTitle(question).then(newTitle => {
-        // === CHANGED 2026-12-14: dedupe against existing titles ===
         const baseTitle = newTitle || (question.slice(0, 30) + (question.length > 30 ? "..." : ""));
         const safeTitle = dedupeTitle(baseTitle);
-        // === END CHANGED ===
         setSessions(prev => prev.map(s => s.id === activeSessionId ? { ...s, title: safeTitle } : s));
         updateSessionTitle(activeSessionId, safeTitle).catch(err => 
           console.warn("[app] Title update failed:", err)
@@ -438,6 +443,7 @@ export default function App() {
             onEdit={handleEditMessage} 
             isLoading={isLoadingMessages} 
             onViewSources={handleViewSources}
+            onCitationClick={handleCitationClick}  // === CHANGED 2026-12-14 ===
           />
           <div className="w-full shrink-0">
             <ChatInput 
@@ -452,8 +458,14 @@ export default function App() {
 
       <SourceDrawer 
         isOpen={sourceDrawerOpen}
-        onClose={() => setSourceDrawerOpen(false)}
+        onClose={() => {
+          setSourceDrawerOpen(false);
+          // === CHANGED 2026-12-14: reset selected source on close ===
+          setSelectedSourceIndex(null);
+          // === END CHANGED ===
+        }}
         sources={activeSources}
+        selectedSourceIndex={selectedSourceIndex}  // === CHANGED 2026-12-14 ===
       />
     </div>
   );

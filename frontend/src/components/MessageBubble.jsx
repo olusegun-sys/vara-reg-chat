@@ -20,7 +20,7 @@ function markdownToPlainText(md) {
     .trim();
 }
 
-export default function MessageBubble({ role, content, sources, isLoading, onEdit, onViewSources }) {
+export default function MessageBubble({ role, content, sources, isLoading, onEdit, onViewSources, onCitationClick }) {
   const isUser = role === "user";
   const [copied, setCopied] = useState(false);
 
@@ -40,7 +40,20 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
       </span>
     </div>
   );
-  
+
+  // === CHANGED 2026-12-14: pre-process [N] → citation:// links ===
+  // Only convert [N] if N is a valid source index. This avoids breaking
+  // normal bracketed text like "[1]" that isn't a citation.
+  const sourceCount = sources?.length || 0;
+  const contentWithCitations = (!isUser && sourceCount > 0 && content)
+    ? content.replace(/\[(\d+)\]/g, (match, n) => {
+        const idx = parseInt(n, 10) - 1;
+        if (idx < 0 || idx >= sourceCount) return match; // invalid index — leave as-is
+        return `[[${n}]](citation://${idx})`;
+      })
+    : content;
+  // === END CHANGED ===
+
   return (
     <div className={`flex flex-col ${isUser ? "items-end" : "items-start"} w-full`}>
       <div
@@ -73,8 +86,30 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
                     ol: ({ node, ...props }) => <ol className="list-decimal pl-5 mb-3 space-y-1" {...props} />,
                     li: ({ node, ...props }) => <li className="text-slate-200" {...props} />,
                     strong: ({ node, ...props }) => <strong className="font-semibold text-white" {...props} />,
-                    a: ({ node, ...props }) => <a className="text-brand-400 hover:underline" {...props} />,
-                    
+                    a: ({ node, href, children, ...props }) => {
+                      // === CHANGED 2026-12-14: render [N] as a clickable citation chip ===
+                      if (href && href.startsWith("citation://")) {
+                        const idx = parseInt(href.replace("citation://", ""), 10);
+                        return (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              if (onCitationClick && !Number.isNaN(idx)) {
+                                onCitationClick(idx);
+                              }
+                            }}
+                            className="inline-flex items-center justify-center min-w-[20px] h-[20px] px-1.5 mx-0.5 rounded-md text-[10px] font-semibold bg-brand-600/25 text-brand-300 hover:bg-brand-600/40 hover:text-brand-200 transition-colors align-baseline cursor-pointer border border-brand-600/30"
+                            title={`Jump to source ${idx + 1}`}
+                            aria-label={`Jump to source ${idx + 1}`}
+                          >
+                            {idx + 1}
+                          </button>
+                        );
+                      }
+                      // Regular link
+                      return <a className="text-brand-400 hover:underline" href={href} {...props}>{children}</a>;
+                    },
                     table: ({ node, ...props }) => (
                       <div className="w-full min-w-0 overflow-x-auto my-4 border border-slate-700/60 rounded-lg shadow-sm">
                         <table className="w-full text-[13.5px] text-left border-collapse" {...props} />
@@ -87,7 +122,7 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
                     td: ({ node, ...props }) => <td className="px-3 sm:px-4 py-2 sm:py-2.5 text-slate-300 align-top" {...props} />,
                   }}
                 >
-                  {content}
+                  {contentWithCitations}
                 </ReactMarkdown>
               </div>
             )}
@@ -103,7 +138,6 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
               </div>
             )}
 
-            {/* The NEW Single Source Button */}
             {sources && sources.length > 0 && (
               <div className="mt-4 pt-3 border-t border-slate-700/60 w-full">
                 <button

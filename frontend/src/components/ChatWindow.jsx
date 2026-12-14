@@ -9,7 +9,9 @@ function LoadingSpinner() {
   );
 }
 
-export default function ChatWindow({ messages, onEdit, isLoading, onViewSources }) {
+// === CHANGED 2026-12-14: accept onCitationClick ===
+export default function ChatWindow({ messages, onEdit, isLoading, onViewSources, onCitationClick }) {
+// === END CHANGED ===
   const scrollContainerRef = useRef(null);
   const prevCountRef = useRef(0);
   const rafPendingRef = useRef(false);
@@ -101,6 +103,7 @@ export default function ChatWindow({ messages, onEdit, isLoading, onViewSources 
               isLoading={msg.isLoading}
               onEdit={onEdit}
               onViewSources={onViewSources}
+              onCitationClick={onCitationClick}  // === CHANGED 2026-12-14 ===
             />
           ))}
         </div>

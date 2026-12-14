@@ -1,7 +1,9 @@
+import { useEffect, useRef } from "react";
 
-import { useEffect } from "react";
+export default function SourceDrawer({ isOpen, onClose, sources, selectedSourceIndex }) {
+  // === CHANGED 2026-12-14: refs for scroll-to-source ===
+  const cardRefs = useRef({});
 
-export default function SourceDrawer({ isOpen, onClose, sources }) {
   // Prevent background scrolling when drawer is open on mobile
   useEffect(() => {
     if (isOpen) {
@@ -20,6 +22,19 @@ export default function SourceDrawer({ isOpen, onClose, sources }) {
     window.addEventListener("keydown", handleEsc);
     return () => window.removeEventListener("keydown", handleEsc);
   }, [onClose]);
+
+  // === CHANGED 2026-12-14: scroll to selected card when it changes ===
+  useEffect(() => {
+    if (!isOpen || selectedSourceIndex == null) return;
+    const el = cardRefs.current[selectedSourceIndex];
+    if (el) {
+      // Use requestAnimationFrame to wait for drawer to finish transitioning open
+      requestAnimationFrame(() => {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    }
+  }, [isOpen, selectedSourceIndex]);
+  // === END CHANGED ===
 
   return (
     <>
@@ -55,50 +70,68 @@ export default function SourceDrawer({ isOpen, onClose, sources }) {
         {/* Source List */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar">
           {sources && sources.length > 0 ? (
-            sources.map((source, i) => (
-              <a
-                key={i}
-                href={source.source_url || "#"}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="block group bg-slate-800/40 hover:bg-slate-800/80 border border-slate-700/50 hover:border-brand-500/50 rounded-xl p-4 transition-all"
-              >
-                <div className="flex items-start gap-3">
-                  <div className="shrink-0 mt-0.5">
-                    <svg className="w-4 h-4 text-brand-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                    </svg>
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <h3 className="text-sm font-medium text-slate-200 group-hover:text-white transition-colors leading-tight mb-1">
-                      {source.document}
-                      {source.section && source.section !== "General" && source.section !== "Web Search Result" && (
-                        <span className="text-slate-400 font-normal"> ({source.section})</span>
-                      )}
-                    </h3>
-                    
-                    {source.authority_tier && (
-                      <span className="inline-block text-[10px] font-semibold text-brand-400 uppercase tracking-wide mb-2 bg-brand-900/30 px-2 py-0.5 rounded-sm">
-                        {source.authority_tier}
+            sources.map((source, i) => {
+              const isSelected = selectedSourceIndex === i;
+              return (
+                <a
+                  key={i}
+                  ref={(el) => { if (el) cardRefs.current[i] = el; }}
+                  href={source.source_url || "#"}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`block group border rounded-xl p-4 transition-all ${
+                    isSelected
+                      ? "bg-brand-900/30 border-brand-500 ring-1 ring-brand-500/50 shadow-lg shadow-brand-900/30"
+                      : "bg-slate-800/40 hover:bg-slate-800/80 border-slate-700/50 hover:border-brand-500/50"
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    {/* === CHANGED 2026-12-14: [N] badge replaces doc icon === */}
+                    <div className="shrink-0 mt-0.5">
+                      <span
+                        className={`inline-flex items-center justify-center min-w-[24px] h-[24px] px-1.5 rounded-md text-[11px] font-bold ${
+                          isSelected
+                            ? "bg-brand-600 text-white"
+                            : "bg-brand-600/20 text-brand-400 group-hover:bg-brand-600/30"
+                        }`}
+                      >
+                        {i + 1}
                       </span>
-                    )}
+                    </div>
+                    {/* === END CHANGED === */}
+                    <div className="flex-1 min-w-0">
+                      <h3 className={`text-sm font-medium leading-tight mb-1 transition-colors ${
+                        isSelected ? "text-white" : "text-slate-200 group-hover:text-white"
+                      }`}>
+                        {source.document}
+                        {source.section && source.section !== "General" && source.section !== "Web Search Result" && (
+                          <span className="text-slate-400 font-normal"> ({source.section})</span>
+                        )}
+                      </h3>
 
-                    {source.snippet && (
-                      <p className="text-xs text-slate-400 italic leading-relaxed mt-2 line-clamp-4">
-                        "{source.snippet}..."
-                      </p>
-                    )}
-                    
-                    <div className="flex items-center gap-1.5 mt-3 text-[11px] text-slate-500 group-hover:text-brand-400 transition-colors">
-                      <span>Open Source</span>
-                      <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                      </svg>
+                      {source.authority_tier && (
+                        <span className="inline-block text-[10px] font-semibold text-brand-400 uppercase tracking-wide mb-2 bg-brand-900/30 px-2 py-0.5 rounded-sm">
+                          {source.authority_tier}
+                        </span>
+                      )}
+
+                      {source.snippet && (
+                        <p className="text-xs text-slate-400 italic leading-relaxed mt-2 line-clamp-4">
+                          "{source.snippet}..."
+                        </p>
+                      )}
+
+                      <div className="flex items-center gap-1.5 mt-3 text-[11px] text-slate-500 group-hover:text-brand-400 transition-colors">
+                        <span>Open Source</span>
+                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                        </svg>
+                      </div>
                     </div>
                   </div>
-                </div>
-              </a>
-            ))
+                </a>
+              );
+            })
           ) : (
             <div className="text-center text-slate-500 text-sm mt-10">
               No sources available for this message.
