@@ -25,6 +25,7 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
   const [copied, setCopied] = useState(false);
 
   const isWebSearch = sources && sources.some(s => s.section === "Web Search Result");
+  const sourceCount = sources?.length || 0;
 
   const handleCopy = () => {
     navigator.clipboard.writeText(markdownToPlainText(content));
@@ -41,17 +42,54 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
     </div>
   );
 
-  // === CHANGED 2026-12-14: pre-process [N] → citation:// links ===
-  // Only convert [N] if N is a valid source index. This avoids breaking
-  // normal bracketed text like "[1]" that isn't a citation.
-  const sourceCount = sources?.length || 0;
-  const contentWithCitations = (!isUser && sourceCount > 0 && content)
-    ? content.replace(/\[(\d+)\]/g, (match, n) => {
-        const idx = parseInt(n, 10) - 1;
-        if (idx < 0 || idx >= sourceCount) return match; // invalid index — leave as-is
-        return `[[${n}]](citation://${idx})`;
-      })
-    : content;
+  // === CHANGED 2026-12-14: CitationText component to parse [N] tokens ===
+  // This replaces the markdown link approach that was stripped by ReactMarkdown.
+  // We override the `text` renderer to intercept the raw string, find [N] tokens,
+  // and return a React fragment with the [N] parts replaced by clickable chips.
+  const renderTextWithCitations = (text) => {
+    if (isUser || sourceCount === 0 || !text) return text;
+
+    // Regex matches [1], [2], etc. (but not [[1]] — we don't want to double-wrap).
+    // Negative lookbehind ensures we don't match inside another bracket.
+    const regex = /(?<!\[)\[(\d+)\](?!\])/g;
+    const parts = [];
+    let lastIndex = 0;
+    let match;
+
+    while ((match = regex.exec(text)) !== null) {
+      const idx = parseInt(match[1], 10) - 1;
+      if (idx < 0 || idx >= sourceCount) continue; // invalid index — skip
+
+      if (match.index > lastIndex) {
+        parts.push(text.slice(lastIndex, match.index));
+      }
+
+      parts.push(
+        <button
+          key={`cite-${match.index}`}
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (onCitationClick) onCitationClick(idx);
+          }}
+          className="inline-flex items-center justify-center min-w-[20px] h-[20px] px-1.5 mx-0.5 rounded-md text-[10px] font-semibold bg-brand-600/25 text-brand-300 hover:bg-brand-600/40 hover:text-brand-200 transition-colors align-baseline cursor-pointer border border-brand-600/30"
+          title={`Jump to source ${idx + 1}`}
+          aria-label={`Jump to source ${idx + 1}`}
+        >
+          {idx + 1}
+        </button>
+      );
+
+      lastIndex = match.index + match[0].length;
+    }
+
+    if (lastIndex < text.length) {
+      parts.push(text.slice(lastIndex));
+    }
+
+    return parts.length > 0 ? <>{parts}</> : text;
+  };
   // === END CHANGED ===
 
   return (
@@ -86,30 +124,16 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
                     ol: ({ node, ...props }) => <ol className="list-decimal pl-5 mb-3 space-y-1" {...props} />,
                     li: ({ node, ...props }) => <li className="text-slate-200" {...props} />,
                     strong: ({ node, ...props }) => <strong className="font-semibold text-white" {...props} />,
-                    a: ({ node, href, children, ...props }) => {
-                      // === CHANGED 2026-12-14: render [N] as a clickable citation chip ===
-                      if (href && href.startsWith("citation://")) {
-                        const idx = parseInt(href.replace("citation://", ""), 10);
-                        return (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              if (onCitationClick && !Number.isNaN(idx)) {
-                                onCitationClick(idx);
-                              }
-                            }}
-                            className="inline-flex items-center justify-center min-w-[20px] h-[20px] px-1.5 mx-0.5 rounded-md text-[10px] font-semibold bg-brand-600/25 text-brand-300 hover:bg-brand-600/40 hover:text-brand-200 transition-colors align-baseline cursor-pointer border border-brand-600/30"
-                            title={`Jump to source ${idx + 1}`}
-                            aria-label={`Jump to source ${idx + 1}`}
-                          >
-                            {idx + 1}
-                          </button>
-                        );
-                      }
-                      // Regular link
-                      return <a className="text-brand-400 hover:underline" href={href} {...props}>{children}</a>;
+                    
+                    // === CHANGED 2026-12-14: Intercept text nodes to render chips ===
+                    text: ({ node, children, ...props }) => {
+                      // children is the raw string from ReactMarkdown
+                      const rawText = typeof children === "string" ? children : String(children ?? "");
+                      return <>{renderTextWithCitations(rawText)}</>;
                     },
+                    // === END CHANGED ===
+
+                    a: ({ node, ...props }) => <a className="text-brand-400 hover:underline" {...props} />,
                     table: ({ node, ...props }) => (
                       <div className="w-full min-w-0 overflow-x-auto my-4 border border-slate-700/60 rounded-lg shadow-sm">
                         <table className="w-full text-[13.5px] text-left border-collapse" {...props} />
@@ -122,7 +146,7 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
                     td: ({ node, ...props }) => <td className="px-3 sm:px-4 py-2 sm:py-2.5 text-slate-300 align-top" {...props} />,
                   }}
                 >
-                  {contentWithCitations}
+                  {content}
                 </ReactMarkdown>
               </div>
             )}
