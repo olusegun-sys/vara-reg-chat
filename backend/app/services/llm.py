@@ -7,9 +7,8 @@ from openai import OpenAI
 from google import genai
 from google.genai import types as genai_types
 from app import config
-from app.services import answer_cache  # === CHANGED 2026-12-11 ===
+from app.services import answer_cache
 
-# === dynamic max_tokens by grounding ===
 _MAX_TOKENS_BY_GROUNDING = {
     "ungrounded": 500,
     "weak":       1500,
@@ -21,7 +20,6 @@ def _select_max_tokens(grounding: str) -> int:
     return _MAX_TOKENS_BY_GROUNDING.get(grounding, config.LLM_MAX_TOKENS)
 
 
-# === 429-aware retry helpers ===
 def _is_rate_limit_error(exc: Exception) -> bool:
     s = str(exc).lower()
     return (
@@ -35,6 +33,18 @@ def _is_transient_error(exc: Exception) -> bool:
         "timeout" in s or "timed out" in s or "connection" in s
         or "temporary" in s or "502" in s or "503" in s or "504" in s
     )
+
+
+# === CHANGED 2026-12-14: defensive Source URL prefix strip ===
+def _clean_snippet(raw: str) -> str:
+    """Strip 'Source URL: ...\n\n' prefix from a snippet. Idempotent — safe to
+    call on already-cleaned snippets. Falls back to raw[:250] if stripping
+    would leave nothing."""
+    if not raw:
+        return ""
+    cleaned = re.sub(r'^Source URL:\s*\S+\s*\n+', '', raw, count=1, flags=re.MULTILINE).strip()
+    return cleaned or raw[:250]
+# === END CHANGED ===
 
 
 SYSTEM_PROMPT = """You are a regulatory compliance research assistant. You are not a lawyer. You do not give legal advice. You answer using the retrieved document excerpts provided in each query.
@@ -59,19 +69,15 @@ Testing Liability: The liability for "testing in real-world conditions" applies 
 JURISDICTION AWARENESS
 Answer only for the selected jurisdiction: AE-Dubai (VARA), EU (AI Act), or NG-CBN (Central Bank of Nigeria). If the jurisdiction is "Web", treat all provided web sources as valid regardless of their original regulator.
 State the user's role clearly (e.g., "As a Deployer, your obligations..."). If ambiguous, state the likely role based on the facts.
-CITATION RULES & ARTICLE VERIFICATION
-Every specific factual claim, rule, or obligation MUST cite its source.
-EU AI ACT: Cite by Article, NOT page number. Format: `[Regulation (EU) 2024/1689, Article 5(1)(e)]`.
-DO NOT GUESS ARTICLE NUMBERS. If you are not 100% certain of the exact article number from the retrieved text, cite the document and page ONLY (e.g., `[Regulation (EU) 2024/1689, p. 53]`). A wrong article number is worse than no article number.
-COMMON ARTICLE MAPPING (use this to verify your citations):
-Article 5 = Prohibited AI practices
-Article 6 = High-risk classification rules
-Article 13 = Transparency and instructions for use
-Article 50 = Transparency obligations for AI interacting with humans (chatbots, deepfakes)
-Article 82 = Union market surveillance (NOT transparency)
-If a claim is about transparency for human interaction, cite Article 50, NOT Article 82.
-VARA: Cite by Part and Clause. Format: `[Rulebook Name, Part 3, Clause 3.1]`.
-Web Search Results: Cite as `[Source Name, URL — tier]`.
+
+CITATION FORMAT — CRITICAL, USE THIS EVERY TIME
+Every specific fact MUST be cited with the source INDEX NUMBER from the numbered SOURCES list provided in the user message. Format: `[N]` where N is the 1-based index of the source.
+Example: "The K-factor is 0.04% of the average staked value [1]."
+For multiple sources on one claim: "[1][2]".
+Do NOT include the source name, URL, or document title in the citation — just [N].
+The frontend renders [N] as a clickable chip that jumps to the source.
+PRECEDENCE: If GROUNDING is "ungrounded", the GROUNDING CHECK refusal rule below takes precedence. Do NOT cite [N] on ungrounded questions — refuse instead.
+
 CROSS-REGULATION FLAGS
 If an EU AI Act question involves personal data, biometrics, or automated decision-making, you MUST append a warning:
 "⚠️ This scenario also triggers GDPR obligations. Consult legal counsel regarding GDPR compliance alongside the AI Act."
@@ -117,6 +123,7 @@ Do NOT add a general-knowledge explanation "for context". The user needs to know
 GROUNDING: unknown — treat as "partial" (legacy behavior for calls without a grounding label).
 The "ungrounded" refusal is a FEATURE, not a bug. A compliance tool that says "I don't know" is more valuable than one that confabulates. Trust is built by refusing when the corpus can't support the answer.
 Be precise, be direct, be helpful, and be honest about limits."""
+
 
 REWRITER_PROMPT = """You rewrite user messages into keyword-rich search queries for a multi-jurisdiction regulatory database.
 CRITICAL — MULTI-CONCEPT QUESTIONS: If the user's question mentions multiple distinct regulatory concepts (e.g., "credit scoring" + "biometric data" + "open-source model"), you MUST preserve ALL of them in the rewritten query. Do NOT condense or drop concepts. A question about three topics needs a query covering three topics.
@@ -205,9 +212,18 @@ def _build_user_message(question: str, chunks: List[Dict[str, Any]], jurisdictio
     context = _build_context(chunks)
     header = f"JURISDICTION: {jurisdiction}\n\n" if jurisdiction else ""
     grounding = chunks[0].get("grounding", "unknown") if chunks else "unknown"
+    sources_list = "\n".join(
+        f"[{i+1}] {c.get('document', 'Unknown')} — page {c.get('page', '?')}"
+        for i, c in enumerate(chunks)
+    )
     first_doc = chunks[0].get("document", "Unknown") if chunks else "Unknown"
     print(f"[DIAG] Jurisdiction Header: '{jurisdiction}' | First Source Doc: '{first_doc}'")
-    return f"{header}GROUNDING: {grounding}\n\nCONTEXT:\n{context}\n\nQUESTION: {question}"
+    return (
+        f"{header}GROUNDING: {grounding}\n\n"
+        f"SOURCES (numbered — use these [N] indices in citations):\n{sources_list}\n\n"
+        f"CONTEXT:\n{context}\n\n"
+        f"QUESTION: {question}"
+    )
 
 
 def _get_client() -> OpenAI:
@@ -283,15 +299,7 @@ Review the draft answer against the context. Output ONLY 'PASS' or 'FAIL'."""
         return True
 
 
-def generate_answer(
-    question: str,
-    chunks: List[Dict[str, Any]],
-    history: List[Dict[str, str]] = None,
-    jurisdiction: str = "",
-    deadline: float = None,
-) -> str:
-    """Uncached generation. Retries respect the deadline. Callers that want
-    caching should use generate_answer_with_cache instead."""
+def generate_answer(question, chunks, history=None, jurisdiction="", deadline=None):
     if not chunks:
         return "I couldn't find authoritative sources..."
 
@@ -309,7 +317,6 @@ def generate_answer(
     def _time_remaining() -> float:
         return max(0.0, deadline - time.time())
 
-    # Tier 1: Groq
     for attempt in (1, 2):
         try:
             client = _get_client()
@@ -323,12 +330,11 @@ def generate_answer(
                     print(f"[llm] Tier 1 (Groq) transient: {e}. Sleeping 12s and retrying...")
                     time.sleep(12)
                     continue
-                print(f"[llm] Tier 1 (Groq) transient but budget exhausted ({_time_remaining():.1f}s left) — falling through.")
+                print(f"[llm] Tier 1 (Groq) transient but budget exhausted — falling through.")
                 break
             print(f"[llm] Tier 1 (Groq) failed: {e}")
             break
 
-    # Tier 2: Gemini
     if config.GEMINI_API_KEY:
         for attempt in (1, 2):
             try:
@@ -361,7 +367,6 @@ def generate_answer(
                 print(f"[llm] Tier 2 (Gemini) failed: {e}")
                 break
 
-    # Tier 3: OpenRouter
     if config.BACKUP_LLM_API_KEY:
         for attempt in (1, 2):
             try:
@@ -382,7 +387,6 @@ def generate_answer(
                 print(f"[llm] Tier 3 (OpenRouter) failed: {e}")
                 break
 
-    # Tier 4: Cloudflare
     if config.CLOUDFLARE_ACCOUNT_ID and config.CLOUDFLARE_API_TOKEN:
         for attempt in (1, 2):
             try:
@@ -413,22 +417,8 @@ def generate_answer(
     raise RuntimeError("All AI providers are currently unavailable. Please wait 60 seconds and try again.")
 
 
-# === CHANGED 2026-12-11: cache-aware wrapper ===
-def generate_answer_with_cache(
-    question: str,
-    chunks: List[Dict[str, Any]],
-    history: List[Dict[str, str]] = None,
-    jurisdiction: str = "",
-    deadline: float = None,
-    raw_question: str = None,
-) -> tuple:
-    """Returns (answer: str, sources: list[dict], was_cached: bool).
-
-    If ANSWER_CACHE_ENABLED and raw_question is provided:
-      - Try cache read first. On hit, return immediately.
-      - On miss, generate, then write to cache.
-    Otherwise, generate without touching the cache.
-    """
+def generate_answer_with_cache(question, chunks, history=None, jurisdiction="", deadline=None, raw_question=None):
+    """Returns (answer: str, sources: list[dict], was_cached: bool)."""
     if not chunks:
         return "I couldn't find authoritative sources...", [], False
 
@@ -441,37 +431,42 @@ def generate_answer_with_cache(
 
     answer = generate_answer(question, chunks, history, jurisdiction, deadline)
 
+    # === CHANGED 2026-12-14: defensive _clean_snippet wraps matched_snippet ===
     sources = [
         {
             "page": c["page"],
             "section": c["section"],
             "document": c["document"],
             "source_url": c.get("source_url", ""),
+            "matched_snippet": _clean_snippet(c.get("matched_snippet") or c.get("text", "")[:250].strip()),
         }
         for c in chunks
     ]
+    # === END CHANGED ===
 
     if answer_key:
         answer_cache.set(answer_key, answer, sources)
 
     return answer, sources, False
-# === END CHANGED ===
 
 
-def stream_answer(
-    question: str,
-    chunks: List[Dict[str, Any]],
-    history: List[Dict[str, str]] = None,
-    jurisdiction: str = "",
-    cache_write_callback=None,  # === CHANGED 2026-12-11 ===
-):
+def stream_answer(question, chunks, history=None, jurisdiction="", cache_write_callback=None):
     if not chunks:
         chunks = [{"page": 1, "section": "No Context", "document": "No Context", "text": "No context.", "grounding": "weak"}]
 
+    # === CHANGED 2026-12-14: defensive _clean_snippet wraps snippet ===
     sources_data = [
-        {"page": c["page"], "section": c["section"], "document": c["document"], "source_url": c.get("source_url", ""), "authority_tier": c.get("authority_tier", ""), "snippet": c.get("text", "")[:250].strip()}
+        {
+            "page": c["page"],
+            "section": c["section"],
+            "document": c["document"],
+            "source_url": c.get("source_url", ""),
+            "authority_tier": c.get("authority_tier", ""),
+            "snippet": _clean_snippet(c.get("matched_snippet") or c.get("text", "")[:250].strip()),
+        }
         for c in chunks if c["document"] != "No Context"
     ]
+    # === END CHANGED ===
     if sources_data:
         yield f"data: {json.dumps({'type': 'sources', 'sources': sources_data})}\n\n"
 
@@ -499,7 +494,6 @@ def stream_answer(
 
     if "couldn't find authoritative" in draft or "don't have that information" in draft:
         yield f"data: {json.dumps({'type': 'text', 'text': draft})}\n\n"
-        # Also cache refusals — they're valid responses for the same question.
         if cache_write_callback is not None:
             try:
                 cache_write_callback(draft, sources_data)
@@ -508,13 +502,11 @@ def stream_answer(
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
         return
 
-    # Stream the draft FIRST
     chunk_size = 200
     for i in range(0, len(draft), chunk_size):
         chunk = draft[i:i + chunk_size]
         yield f"data: {json.dumps({'type': 'text', 'text': chunk})}\n\n"
 
-    # Critic AFTER (advisory only, off by default in prod)
     if config.CRITIC_ENABLED:
         try:
             is_safe = yield from _run_with_heartbeat(critic_check, question, chunks, draft)
@@ -523,13 +515,11 @@ def stream_answer(
         except Exception as e:
             print(f"[stream] critic_check failed: {e}")
 
-    # === CHANGED 2026-12-11: write to answer cache before done ===
     if cache_write_callback is not None:
         try:
             cache_write_callback(draft, sources_data)
         except Exception as e:
             print(f"[stream] cache_write_callback failed (non-fatal): {e}")
-    # === END CHANGED ===
 
     yield f"data: {json.dumps({'type': 'done'})}\n\n"
 

@@ -12,10 +12,8 @@ from rank_bm25 import BM25Okapi
 from app import config
 from app.services import embedding_cache
 
-# Initialize Cohere client
 co = cohere.Client(api_key=config.COHERE_API_KEY)
 
-# --- Module-level cache -----------------------------------------------------
 _INDEX = None
 _METADATA = None
 _BM25 = None
@@ -46,15 +44,12 @@ def _load_index_and_metadata() -> tuple:
     return _INDEX, _METADATA
 
 
-# All known document titles, used by _fetch_named_rulebook_chunks.
 _ALL_DOCUMENT_TITLES = [
     doc["title"]
     for jurisdiction in config.JURISDICTIONS.values()
     for doc in jurisdiction.get("documents", [])
 ]
 
-
-# --- Confidence threshold ---------------------------------------------------
 LOW_CONFIDENCE_DISTANCE = 1.15
 
 
@@ -68,11 +63,7 @@ def is_low_confidence(chunks: List[Dict[str, Any]]) -> bool:
     return _best_distance(chunks) > LOW_CONFIDENCE_DISTANCE
 
 
-def _contains_query_subject(
-    chunks: List[Dict[str, Any]],
-    raw_question: str,
-    rewritten_query: str = None,
-) -> bool:
+def _contains_query_subject(chunks, raw_question, rewritten_query=None):
     if not chunks or not raw_question:
         return False
 
@@ -95,11 +86,9 @@ def _contains_query_subject(
         target_num = article_match.group(1)
         target_section = "Article " + target_num
         target_phrase_prefix = ("article " + target_num).lower()
-
         for c in chunks:
             if (c.get("section") or "").strip() == target_section:
                 return True
-
         for c in chunks:
             head = (c.get("text") or "")[:100].lower().lstrip()
             if head.startswith(target_phrase_prefix):
@@ -119,16 +108,13 @@ def _contains_query_subject(
             continue
         words = re.findall(r'\w+', q.lower())
         keywords = [w for w in words if len(w) > 3 and w not in stopwords]
-
         if not keywords:
             continue
-
         for c in chunks:
             text = (c.get("text") or "").lower()
             for kw in keywords:
                 if kw in text:
                     return True
-
         for i in range(len(keywords) - 1):
             phrase = keywords[i] + " " + keywords[i + 1]
             for c in chunks:
@@ -138,19 +124,12 @@ def _contains_query_subject(
     return False
 
 
-def _classify_grounding(
-    chunks: List[Dict[str, Any]],
-    raw_question: str,
-    rewritten_query: str = None,
-) -> str:
+def _classify_grounding(chunks, raw_question, rewritten_query=None):
     if not chunks:
         return "weak"
-
     if not _contains_query_subject(chunks, raw_question, rewritten_query):
         return "ungrounded"
-
     best = _best_distance(chunks)
-
     if best <= LOW_CONFIDENCE_DISTANCE:
         return "strong"
     if best > LOW_CONFIDENCE_DISTANCE:
@@ -158,11 +137,7 @@ def _classify_grounding(
     return "partial"
 
 
-def _attach_grounding(
-    chunks: List[Dict[str, Any]],
-    raw_question: str,
-    rewritten_query: str = None,
-) -> List[Dict[str, Any]]:
+def _attach_grounding(chunks, raw_question, rewritten_query=None):
     if not chunks:
         return chunks
     label = _classify_grounding(chunks, raw_question, rewritten_query)
@@ -171,7 +146,6 @@ def _attach_grounding(
     return chunks
 
 
-# --- VARA "Part" Mapping ---------------------------------------------------
 _VARA_PART_MAPPING = {
     "Exchange Services Rulebook": [
         {"start": 1, "end": 20, "section": "Part 1 (General)"},
@@ -189,7 +163,7 @@ _VARA_PART_MAPPING = {
 }
 
 
-def _attach_source_urls(chunks: List[Dict[str, Any]], jurisdiction: str) -> List[Dict[str, Any]]:
+def _attach_source_urls(chunks, jurisdiction):
     registry = config.JURISDICTIONS.get(jurisdiction, {}).get("documents", [])
     url_by_title = {d["title"]: d.get("source_url", "") for d in registry}
 
@@ -197,51 +171,77 @@ def _attach_source_urls(chunks: List[Dict[str, Any]], jurisdiction: str) -> List
         title = c.get("document", "")
         page = c.get("page", 1)
         url = url_by_title.get(title, "")
-
         if title in _VARA_PART_MAPPING:
             for mapping in _VARA_PART_MAPPING[title]:
                 if mapping["start"] <= page <= mapping["end"]:
                     c["section"] = mapping["section"]
                     break
-
         if url and url.lower().endswith('.pdf') and page > 1:
             search_phrase = c.get("text", "")[:50].replace("\n", " ").strip()
             encoded_phrase = urllib.parse.quote(search_phrase)
             url = f"{url}#page={page}&search=%22{encoded_phrase}%22"
-
         c["source_url"] = url
     return chunks
 
 
-def _extract_keywords(text: str) -> str:
+def _extract_keywords(text):
     stopwords = {"what", "are", "the", "for", "is", "a", "an", "and", "or", "in", "on", "of", "to", "with", "by", "from", "how", "does", "do", "can", "could", "should", "would"}
     words = re.findall(r'\b\w+\b', text.lower())
     filtered = [w for w in words if w not in stopwords and len(w) > 2]
     return " ".join(filtered)
 
 
-def _search_faiss(
-    query: str,
-    jurisdiction: str,
-    top_k: int,
-    raw_question: str = None,
-) -> List[Dict[str, Any]]:
+# === CHANGED 2026-12-14: matched-snippet extraction + Source URL prefix stripping ===
+def _extract_matched_snippet(text: str, question: str, max_chars: int = 300) -> str:
+    """Find the sentence in `text` with the most distinctive-word overlap with
+    `question`. Falls back to the first `max_chars` if no sentence stands out."""
+    if not text:
+        return ""
+    # Strip "Source URL: ...\n\n" prefix if present (web-search chunks embed the
+    # URL at the start of the text, which isn't part of the answer content).
+    text = re.sub(r'^Source URL:\s*\S+\s*\n+', '', text).strip()
+    if not text:
+        return ""
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    if not sentences:
+        return text[:max_chars]
+    stopwords = {
+        "what", "is", "are", "the", "for", "a", "an", "of", "to", "in", "on",
+        "by", "with", "how", "does", "do", "can", "could", "should", "would",
+        "was", "were", "be", "been", "being", "have", "has", "had", "having",
+        "about", "under", "over", "into", "via", "per", "which", "who", "whom",
+        "whose", "where", "when", "why", "than", "then", "there", "their", "they",
+    }
+    q_words = {
+        w.lower() for w in re.findall(r'\w+', question)
+        if len(w) > 3 and w.lower() not in stopwords
+    }
+    if not q_words:
+        return text[:max_chars]
+    best_idx, best_score = 0, -1
+    for i, s in enumerate(sentences):
+        s_lower = s.lower()
+        score = sum(1 for w in q_words if w in s_lower)
+        if score > best_score:
+            best_score = score
+            best_idx = i
+    snippet = sentences[best_idx]
+    if len(snippet) > max_chars:
+        snippet = snippet[:max_chars].rsplit(' ', 1)[0] + "..."
+    return snippet
+# === END CHANGED ===
+
+
+def _search_faiss(query, jurisdiction, top_k, raw_question=None):
     index, metadata = _load_index_and_metadata()
 
-    # === CHANGED 2026-12-10: dual-key cache read (rewritten + raw) ===
-    # If the raw-question key hits, skip Cohere even if the rewrite differed.
     query_vec = None
     if config.EMBEDDING_CACHE_ENABLED:
         cached = embedding_cache.get(query, jurisdiction, "search_query", raw_question=raw_question)
         if cached is not None:
             query_vec = np.array(cached, dtype="float32").reshape(1, -1)
-    # === END CHANGED ===
 
     if query_vec is None:
-        # === CHANGED 2026-12-10: deadline-aware Cohere retry ===
-        # Shorter backoff (3/6/12 vs 5/15/30), and each sleep checks remaining
-        # budget. If a sleep would exceed the deadline, raise immediately so
-        # the caller can fall through instead of hanging 50s.
         deadline = time.time() + config.REQUEST_DEADLINE_SECONDS
         max_retries = 3
         backoff_schedule = [3, 6, 12]
@@ -272,7 +272,6 @@ def _search_faiss(
                         "The embedding service (Cohere) is temporarily unreachable. "
                         "Please try again in 60 seconds."
                     ) from e
-        # === END CHANGED ===
 
         query_vec = np.array(response.embeddings, dtype="float32").reshape(1, -1)
 
@@ -306,10 +305,9 @@ def _search_faiss(
     return chunks
 
 
-def _search_bm25(query: str, jurisdiction: str, top_k: int) -> List[Dict[str, Any]]:
+def _search_bm25(query, jurisdiction, top_k):
     _, metadata = _load_index_and_metadata()
     tokenized_query = re.findall(r'\w+', query.lower())
-
     scores = _BM25.get_scores(tokenized_query)
     top_indices = np.argsort(scores)[::-1]
 
@@ -330,43 +328,28 @@ def _search_bm25(query: str, jurisdiction: str, top_k: int) -> List[Dict[str, An
         })
         if len(chunks) >= top_k:
             break
-
     return chunks
 
 
-def _reciprocal_rank_fusion(
-    list1: List[Dict[str, Any]],
-    list2: List[Dict[str, Any]],
-    k: int = 60,
-) -> List[Dict[str, Any]]:
+def _reciprocal_rank_fusion(list1, list2, k=60):
     rrf_scores = {}
     chunk_map = {}
-
     for rank, chunk in enumerate(list1):
         idx = chunk["id"]
         chunk_map[idx] = chunk
         rrf_scores[idx] = rrf_scores.get(idx, 0) + 1.0 / (k + rank + 1)
-
     for rank, chunk in enumerate(list2):
         idx = chunk["id"]
         chunk_map[idx] = chunk
         rrf_scores[idx] = rrf_scores.get(idx, 0) + 1.0 / (k + rank + 1)
-
     sorted_indices = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)
-
     return [chunk_map[idx] for idx in sorted_indices]
 
 
-def _fetch_named_rulebook_chunks(
-    raw_question: str,
-    jurisdiction: str,
-    top_k: int,
-) -> List[Dict[str, Any]]:
+def _fetch_named_rulebook_chunks(raw_question, jurisdiction, top_k):
     if not raw_question:
         return []
-
     question_lower = raw_question.lower()
-
     named_docs = []
     for doc_title in _ALL_DOCUMENT_TITLES:
         title_lower = doc_title.lower()
@@ -377,12 +360,9 @@ def _fetch_named_rulebook_chunks(
                 named_docs.append(doc_title)
         elif title_lower in question_lower:
             named_docs.append(doc_title)
-
     if not named_docs:
         return []
-
     _, metadata = _load_index_and_metadata()
-
     chunks_per_doc = max(1, (top_k * 2) // len(named_docs))
     chunks = []
     for target_doc in named_docs:
@@ -403,16 +383,10 @@ def _fetch_named_rulebook_chunks(
             doc_chunks += 1
             if doc_chunks >= chunks_per_doc:
                 break
-
     return chunks
 
 
-def retrieve_chunks(
-    question: str,
-    jurisdiction: str,
-    top_k: int = None,
-    raw_question: str = None,
-) -> List[Dict[str, Any]]:
+def retrieve_chunks(question, jurisdiction, top_k=None, raw_question=None):
     top_k = top_k or config.TOP_K_RESULTS
     index, _ = _load_index_and_metadata()
     if index.ntotal == 0:
@@ -429,9 +403,6 @@ def retrieve_chunks(
     else:
         chunks = []
 
-    # === CHANGED 2026-12-10: broader-search skip threshold now configurable ===
-    # Default 1.3 (was 1.5). Skipping the second Cohere call on hopeless queries
-    # saves 5-15% of requests a retry round trip.
     if is_low_confidence(faiss_chunks):
         best_dist = _best_distance(faiss_chunks)
         if best_dist > config.HOPELESS_DISTANCE_THRESHOLD:
@@ -445,16 +416,14 @@ def retrieve_chunks(
                 if broader_faiss and _best_distance(broader_faiss) < best_dist:
                     print(f"[retrieval] Broader search improved confidence (new dist: {_best_distance(broader_faiss):.2f}). Using broader results.")
                     chunks = _reciprocal_rank_fusion(broader_faiss, broader_bm25)
-    # === END CHANGED ===
 
     named_chunks = _fetch_named_rulebook_chunks(raw_question, jurisdiction, top_k)
     if named_chunks:
-        by_doc: Dict[str, List[Dict[str, Any]]] = {}
+        by_doc = {}
         for c in named_chunks:
             by_doc.setdefault(c.get("document", ""), []).append(c)
-
         existing_ids = {c["id"] for c in chunks}
-        interleaved: List[Dict[str, Any]] = []
+        interleaved = []
         while any(by_doc.values()):
             for doc_title, doc_chunks in by_doc.items():
                 if doc_chunks:
@@ -462,17 +431,19 @@ def retrieve_chunks(
                     if c["id"] not in existing_ids:
                         interleaved.append(c)
                         existing_ids.add(c["id"])
-
         chunks = interleaved + chunks
         print(f"[retrieval] Named rulebook chunks injected: {len(interleaved)} (round-robin)")
 
     chunks = chunks[:top_k]
-
     chunks = _attach_source_urls(chunks, jurisdiction)
+
+    for c in chunks:
+        c["matched_snippet"] = _extract_matched_snippet(c.get("text", ""), raw_question)
+
     return _attach_grounding(chunks, raw_question, rewritten_query=question)
 
 
-def get_chunk_count() -> int:
+def get_chunk_count():
     try:
         index, _ = _load_index_and_metadata()
         return index.ntotal
@@ -495,7 +466,6 @@ if __name__ == "__main__":
     ]
 
     print("=== Grounding test harness (full pipeline, mirrors live) ===")
-    print("(Cost: Cohere calls only on cache misses. 7 Groq calls for the rewriter. ~2k Groq tokens.)")
     print()
 
     passed = 0
@@ -506,20 +476,17 @@ if __name__ == "__main__":
             print(f"[harness] {label}")
             print(f"  raw question: {question!r}")
             print(f"  rewritten:    {rewritten!r}")
-
             chunks = retrieve_chunks(rewritten, jurisdiction, raw_question=question)
-
             actual = chunks[0].get("grounding") if chunks else "NO CHUNKS"
             status = "PASS" if actual == expected else "FAIL"
             if status == "PASS":
                 passed += 1
             else:
                 failed += 1
-
             print(f"  expected: {expected}, actual: {actual}, chunks: {len(chunks)}")
             if chunks:
                 print(f"  top: {chunks[0].get('document', '?')} p.{chunks[0].get('page', '?')} section={chunks[0].get('section', '?')!r}")
-                print(f"  docs: {[c.get('document', '?') for c in chunks]}")
+                print(f"  matched_snippet: {chunks[0].get('matched_snippet', '')[:120]!r}...")
             print()
         except Exception as e:
             failed += 1

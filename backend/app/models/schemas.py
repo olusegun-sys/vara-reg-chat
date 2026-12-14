@@ -14,9 +14,10 @@ class SourceReference(BaseModel):
     section: str
     document: str
     # ADDED: source_url enables /api/chat (non-streaming) to return web URLs.
-    # Without this, eval scripts and API clients can't distinguish internal
-    # rulebook sources from live web-search fallback results.
     source_url: str = ""
+    # === CHANGED 2026-12-13: snippet carries the matched sentence for citation UX ===
+    snippet: Optional[str] = ""
+    # === END CHANGED ===
 
 
 class ChatResponse(BaseModel):

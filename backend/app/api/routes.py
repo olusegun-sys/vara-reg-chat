@@ -1,21 +1,16 @@
 import uuid
 import re
 import time
-import json  # === CHANGED 2026-12-11: for cache-hit stream events ===
+import json
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from app.models.schemas import (
-    ChatRequest,
-    ChatResponse,
-    SourceReference,
-    HealthResponse,
-    JurisdictionInfo,
-    TitleRequest,
-    TitleResponse,
+    ChatRequest, ChatResponse, SourceReference, HealthResponse,
+    JurisdictionInfo, TitleRequest, TitleResponse,
 )
 from app.services import retrieval, llm, memory, web_search
-from app.services import answer_cache  # === CHANGED 2026-12-11 ===
+from app.services import answer_cache
 from app import config
 
 router = APIRouter()
@@ -44,16 +39,13 @@ def _question_names_corpus_rulebook(question: str, jurisdiction: str) -> bool:
     question_lower = question.lower()
     for doc in config.JURISDICTIONS.get(jurisdiction, {}).get("documents", []):
         title_lower = doc["title"].lower()
-
         if title_lower in question_lower:
             return True
-
         short_lower = title_lower.split(" and ")[0].strip()
         if short_lower and "rulebook" in title_lower:
             candidate = short_lower + " rulebook" if not short_lower.endswith("rulebook") else short_lower
             if candidate in question_lower:
                 return True
-
         topic_words = _rulebook_topic_words(doc["title"])
         if len(topic_words) >= 2:
             matches = sum(1 for w in topic_words if w in question_lower)
@@ -110,12 +102,12 @@ def _web_source_is_relevant(source: dict, question: str) -> bool:
     return False
 
 
+# === CHANGED 2026-12-14: attach matched_snippet to web chunks ===
 def _apply_web_fallback(question: str) -> tuple:
     web_chunks = web_search.search_web(question)
     if not web_chunks:
         print("[fallback] Web search returned no trusted sources. Refusing honestly.")
         return [], False, "AE-Dubai"
-
     relevant_chunks = [c for c in web_chunks if _web_source_is_relevant(c, question)]
     dropped = len(web_chunks) - len(relevant_chunks)
     if dropped:
@@ -123,17 +115,23 @@ def _apply_web_fallback(question: str) -> tuple:
     if not relevant_chunks:
         print("[fallback] No relevant web sources survived filtering. Refusing honestly.")
         return [], False, "AE-Dubai"
-
     primary = [c for c in relevant_chunks if c.get("authority_tier") == "primary"]
     press = [c for c in relevant_chunks if c.get("authority_tier") == "press"]
     general = [c for c in relevant_chunks if c.get("authority_tier") == "general"]
     ranked = primary + press + general
 
+    # web_search chunks don't have matched_snippet. Compute it here so the
+    # source drawer shows the fact-containing sentence, not the "Source URL:" head.
+    from app.services.retrieval import _extract_matched_snippet
+    for c in ranked:
+        if not c.get("matched_snippet"):
+            c["matched_snippet"] = _extract_matched_snippet(c.get("text", ""), question)
+
     for c in ranked:
         if c.get("grounding") != "strong":
             c["grounding"] = "strong"
-
     return ranked, True, "Web"
+# === END CHANGED ===
 
 
 class SaveFactsRequest(BaseModel):
@@ -156,10 +154,7 @@ def health():
     except Exception:
         count, loaded = 0, False
     return HealthResponse(
-        status="ok",
-        vector_store_loaded=loaded,
-        chunk_count=count,
-        llm_provider=config.LLM_BASE_URL,
+        status="ok", vector_store_loaded=loaded, chunk_count=count, llm_provider=config.LLM_BASE_URL,
     )
 
 @router.get("/warmup")
@@ -190,9 +185,7 @@ def chat(req: ChatRequest):
     if not search_query.strip():
         search_query = req.question
 
-    chunks = retrieval.retrieve_chunks(
-        search_query, req.jurisdiction, raw_question=req.question
-    )
+    chunks = retrieval.retrieve_chunks(search_query, req.jurisdiction, raw_question=req.question)
 
     should_fallback, reason = _needs_web_fallback(req.question, chunks, req.jurisdiction)
     active_jurisdiction = req.jurisdiction
@@ -209,10 +202,7 @@ def chat(req: ChatRequest):
             "Try asking about a specific regulator or rule."
         )
         return ChatResponse(
-            answer=refusal,
-            sources=[],
-            session_id=req.session_id or str(uuid.uuid4()),
-            model_used=config.LLM_MODEL,
+            answer=refusal, sources=[], session_id=req.session_id or str(uuid.uuid4()), model_used=config.LLM_MODEL,
         )
 
     try:
@@ -242,15 +232,14 @@ def chat(req: ChatRequest):
             section=s["section"],
             document=s["document"],
             source_url=s.get("source_url", ""),
+            snippet=s.get("matched_snippet") or s.get("snippet", ""),
         )
         for s in sources_dicts
     ]
 
     return ChatResponse(
-        answer=answer,
-        sources=sources,
-        session_id=req.session_id or str(uuid.uuid4()),
-        model_used=config.LLM_MODEL,
+        answer=answer, sources=sources,
+        session_id=req.session_id or str(uuid.uuid4()), model_used=config.LLM_MODEL,
     )
 
 
@@ -263,9 +252,7 @@ def chat_stream(req: ChatRequest):
     if not search_query.strip():
         search_query = req.question
 
-    chunks = retrieval.retrieve_chunks(
-        search_query, req.jurisdiction, raw_question=req.question
-    )
+    chunks = retrieval.retrieve_chunks(search_query, req.jurisdiction, raw_question=req.question)
 
     should_fallback, reason = _needs_web_fallback(req.question, chunks, req.jurisdiction)
     active_jurisdiction = req.jurisdiction
@@ -274,7 +261,6 @@ def chat_stream(req: ChatRequest):
         print(f"[fallback:pre] {reason}. Triggering web search.")
         chunks, ok, active_jurisdiction = _apply_web_fallback(req.question)
 
-    # === CHANGED 2026-12-11: instant cached stream on hit ===
     if config.ANSWER_CACHE_ENABLED and req.question:
         answer_key = answer_cache.make_key(req.question, active_jurisdiction, req.history)
         cached = answer_cache.get(answer_key)
@@ -293,17 +279,10 @@ def chat_stream(req: ChatRequest):
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
             return StreamingResponse(
-                _cached_stream(),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
+                _cached_stream(), media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
             )
-    # === END CHANGED ===
 
-    # Miss: stream normally, write to cache at the end
     def _cache_write_cb(final_answer, final_sources):
         if config.ANSWER_CACHE_ENABLED and req.question:
             key = answer_cache.make_key(req.question, active_jurisdiction, req.history)
@@ -315,18 +294,13 @@ def chat_stream(req: ChatRequest):
             cache_write_callback=_cache_write_cb,
         ),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
 
 
 @router.post("/title", response_model=TitleResponse)
 def title(req: TitleRequest):
-    title_text = llm.generate_title(req.question)
-    return TitleResponse(title=title_text)
+    return TitleResponse(title=llm.generate_title(req.question))
 
 
 @router.get("/debug-search")
@@ -335,21 +309,14 @@ def debug_search(q: str, jurisdiction: str = "AE-Dubai"):
         search_query = llm.rewrite_query(q, jurisdiction)
         if not search_query.strip():
             search_query = q
-
-        chunks = retrieval.retrieve_chunks(
-            search_query, jurisdiction, raw_question=q
-        )
-
+        chunks = retrieval.retrieve_chunks(search_query, jurisdiction, raw_question=q)
         should_fallback, reason = _needs_web_fallback(q, chunks, jurisdiction)
         internal_chunks = chunks
-
         if should_fallback:
             print(f"[debug-search fallback] {reason}. Triggering web search.")
             chunks, _, _ = _apply_web_fallback(q)
-
         best_dist = min((c.get("distance", 99) for c in internal_chunks), default=None)
         would_refuse = (len(chunks) == 0)
-
         return {
             "original_query": q,
             "rewritten_query": search_query,
@@ -361,14 +328,11 @@ def debug_search(q: str, jurisdiction: str = "AE-Dubai"):
             "would_refuse": would_refuse,
             "chunks": [
                 {
-                    "page": c["page"],
-                    "section": c["section"],
-                    "document": c["document"],
-                    "source_url": c.get("source_url", ""),
-                    "authority_tier": c.get("authority_tier", ""),
-                    "distance": c.get("distance", 0),
-                    "grounding": c.get("grounding", ""),
-                    "text_snippet": c["text"][:150] + "..."
+                    "page": c["page"], "section": c["section"], "document": c["document"],
+                    "source_url": c.get("source_url", ""), "authority_tier": c.get("authority_tier", ""),
+                    "distance": c.get("distance", 0), "grounding": c.get("grounding", ""),
+                    "text_snippet": c["text"][:150] + "...",
+                    "matched_snippet": (c.get("matched_snippet") or "")[:150] + "...",
                 }
                 for c in chunks
             ],
