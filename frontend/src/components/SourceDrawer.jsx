@@ -1,8 +1,10 @@
 import { useEffect, useRef } from "react";
 
 export default function SourceDrawer({ isOpen, onClose, sources, selectedSourceIndex }) {
-  // === CHANGED 2026-12-14: refs for scroll-to-source ===
   const cardRefs = useRef({});
+  // === CHANGED 2026-12-14: drawer ref for transition detection ===
+  const drawerRef = useRef(null);
+  // === END CHANGED ===
 
   // Prevent background scrolling when drawer is open on mobile
   useEffect(() => {
@@ -23,15 +25,37 @@ export default function SourceDrawer({ isOpen, onClose, sources, selectedSourceI
     return () => window.removeEventListener("keydown", handleEsc);
   }, [onClose]);
 
-  // === CHANGED 2026-12-14: scroll to selected card when it changes ===
+  // === CHANGED 2026-12-14: robust scroll-to-source (handles transition) ===
+  // The drawer slides in over 300ms. scrollIntoView fires too early if the
+  // element is still off-screen. Wait for the transition to complete, but
+  // only if the drawer is still mid-transition (measured via bounding rect).
   useEffect(() => {
     if (!isOpen || selectedSourceIndex == null) return;
+
     const el = cardRefs.current[selectedSourceIndex];
-    if (el) {
-      // Use requestAnimationFrame to wait for drawer to finish transitioning open
-      requestAnimationFrame(() => {
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
-      });
+    const drawer = drawerRef.current;
+    if (!el || !drawer) return;
+
+    const doScroll = () => {
+      // scrollIntoView with block: "center" works because the drawer's
+      // inner container has overflow-y-auto — the browser finds it as the
+      // nearest scrollable ancestor.
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    };
+
+    // If the drawer is already fully on-screen (left edge >= 0), scroll now.
+    // Otherwise it's mid-transition — wait for it to settle.
+    const rect = drawer.getBoundingClientRect();
+    const isSettled = rect.left >= 0;
+
+    if (isSettled) {
+      // Use RAF to ensure the DOM has painted the card before scrolling
+      const raf = requestAnimationFrame(doScroll);
+      return () => cancelAnimationFrame(raf);
+    } else {
+      // Drawer is sliding in — wait 350ms (300ms transition + 50ms buffer)
+      const timer = setTimeout(doScroll, 350);
+      return () => clearTimeout(timer);
     }
   }, [isOpen, selectedSourceIndex]);
   // === END CHANGED ===
@@ -48,6 +72,7 @@ export default function SourceDrawer({ isOpen, onClose, sources, selectedSourceI
 
       {/* Drawer Panel */}
       <div
+        ref={drawerRef}  // === CHANGED 2026-12-14 ===
         className={`fixed inset-y-0 right-0 z-[70] w-full sm:w-[400px] bg-[#12141B] border-l border-slate-800 shadow-2xl transform transition-transform duration-300 ease-in-out flex flex-col ${
           isOpen ? "translate-x-0" : "translate-x-full"
         }`}
@@ -86,7 +111,6 @@ export default function SourceDrawer({ isOpen, onClose, sources, selectedSourceI
                   }`}
                 >
                   <div className="flex items-start gap-3">
-                    {/* === CHANGED 2026-12-14: [N] badge replaces doc icon === */}
                     <div className="shrink-0 mt-0.5">
                       <span
                         className={`inline-flex items-center justify-center min-w-[24px] h-[24px] px-1.5 rounded-md text-[11px] font-bold ${
@@ -98,7 +122,6 @@ export default function SourceDrawer({ isOpen, onClose, sources, selectedSourceI
                         {i + 1}
                       </span>
                     </div>
-                    {/* === END CHANGED === */}
                     <div className="flex-1 min-w-0">
                       <h3 className={`text-sm font-medium leading-tight mb-1 transition-colors ${
                         isSelected ? "text-white" : "text-slate-200 group-hover:text-white"
