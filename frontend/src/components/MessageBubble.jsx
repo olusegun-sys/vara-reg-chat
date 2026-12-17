@@ -20,6 +20,89 @@ function markdownToPlainText(md) {
     .trim();
 }
 
+// === CHANGED 2026-12-17: v10-compatible citation chip rendering ===
+// ReactMarkdown v10 doesn't honor `components.text` — text nodes pass through
+// the default renderer. So we intercept at the container level instead:
+// walk the children array of `<p>`, `<li>`, `<strong>`, etc., find [N] tokens
+// in text children, and replace them with clickable <button> chips.
+//
+// This works on v8, v9, and v10 — no version-specific API, no rehype plugins.
+
+const CITATION_REGEX = /(?<!\[)\[(\d+)\](?!\])/g;
+
+function renderTextWithCitations(text, sourceCount, onCitationClick) {
+  if (!text || sourceCount === 0 || typeof text !== "string") return text;
+
+  const parts = [];
+  let lastIndex = 0;
+  let match;
+  CITATION_REGEX.lastIndex = 0; // reset stateful regex
+
+  while ((match = CITATION_REGEX.exec(text)) !== null) {
+    const idx = parseInt(match[1], 10) - 1;
+    if (idx < 0 || idx >= sourceCount) continue; // invalid index — skip
+
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
+    }
+
+    parts.push(
+      <button
+        key={`cite-${match.index}`}
+        type="button"
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (onCitationClick) onCitationClick(idx);
+        }}
+        className="inline-flex items-center justify-center min-w-[20px] h-[20px] px-1.5 mx-0.5 rounded-md text-[10px] font-semibold bg-brand-600/25 text-brand-300 hover:bg-brand-600/40 hover:text-brand-200 transition-colors align-baseline cursor-pointer border border-brand-600/30"
+        title={`Jump to source ${idx + 1}`}
+        aria-label={`Jump to source ${idx + 1}`}
+      >
+        {idx + 1}
+      </button>
+    );
+
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+
+  return parts.length > 0 ? parts : text;
+}
+
+function renderChildrenWithCitations(children, sourceCount, onCitationClick) {
+  if (children == null) return children;
+
+  const processNode = (node, key) => {
+    // String → find [N] tokens, replace with chips
+    if (typeof node === "string") {
+      return renderTextWithCitations(node, sourceCount, onCitationClick);
+    }
+    // Array → recurse each child
+    if (Array.isArray(node)) {
+      return node.map((child, i) => {
+        const processed = processNode(child, i);
+        return processed === child ? child : <span key={i}>{processed}</span>;
+      });
+    }
+    // React element → recurse its props.children
+    if (node && typeof node === "object" && node.props && node.props.children !== undefined) {
+      const newChildren = renderChildrenWithCitations(node.props.children, sourceCount, onCitationClick);
+      if (newChildren === node.props.children) return node;
+      // Clone element with new children
+      return { ...node, props: { ...node.props, children: newChildren } };
+    }
+    return node;
+  };
+
+  return processNode(children);
+}
+// === END CHANGED ===
+
+
 export default function MessageBubble({ role, content, sources, isLoading, onEdit, onViewSources, onCitationClick }) {
   const isUser = role === "user";
   const [copied, setCopied] = useState(false);
@@ -42,55 +125,8 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
     </div>
   );
 
-  // === CHANGED 2026-12-14: CitationText component to parse [N] tokens ===
-  // This replaces the markdown link approach that was stripped by ReactMarkdown.
-  // We override the `text` renderer to intercept the raw string, find [N] tokens,
-  // and return a React fragment with the [N] parts replaced by clickable chips.
-  const renderTextWithCitations = (text) => {
-    if (isUser || sourceCount === 0 || !text) return text;
-
-    // Regex matches [1], [2], etc. (but not [[1]] — we don't want to double-wrap).
-    // Negative lookbehind ensures we don't match inside another bracket.
-    const regex = /(?<!\[)\[(\d+)\](?!\])/g;
-    const parts = [];
-    let lastIndex = 0;
-    let match;
-
-    while ((match = regex.exec(text)) !== null) {
-      const idx = parseInt(match[1], 10) - 1;
-      if (idx < 0 || idx >= sourceCount) continue; // invalid index — skip
-
-      if (match.index > lastIndex) {
-        parts.push(text.slice(lastIndex, match.index));
-      }
-
-      parts.push(
-        <button
-          key={`cite-${match.index}`}
-          type="button"
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (onCitationClick) onCitationClick(idx);
-          }}
-          className="inline-flex items-center justify-center min-w-[20px] h-[20px] px-1.5 mx-0.5 rounded-md text-[10px] font-semibold bg-brand-600/25 text-brand-300 hover:bg-brand-600/40 hover:text-brand-200 transition-colors align-baseline cursor-pointer border border-brand-600/30"
-          title={`Jump to source ${idx + 1}`}
-          aria-label={`Jump to source ${idx + 1}`}
-        >
-          {idx + 1}
-        </button>
-      );
-
-      lastIndex = match.index + match[0].length;
-    }
-
-    if (lastIndex < text.length) {
-      parts.push(text.slice(lastIndex));
-    }
-
-    return parts.length > 0 ? <>{parts}</> : text;
-  };
-  // === END CHANGED ===
+  // Helper: wrap children with citation chips
+  const withCitations = (children) => renderChildrenWithCitations(children, sourceCount, onCitationClick);
 
   return (
     <div className={`flex flex-col ${isUser ? "items-end" : "items-start"} w-full`}>
@@ -119,21 +155,14 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm]}
                   components={{
-                    p: ({ node, ...props }) => <p className="mb-3 last:mb-0" {...props} />,
+                    p: ({ node, children, ...props }) => <p className="mb-3 last:mb-0" {...props}>{withCitations(children)}</p>,
                     ul: ({ node, ...props }) => <ul className="list-disc pl-5 mb-3 space-y-1" {...props} />,
                     ol: ({ node, ...props }) => <ol className="list-decimal pl-5 mb-3 space-y-1" {...props} />,
-                    li: ({ node, ...props }) => <li className="text-slate-200" {...props} />,
-                    strong: ({ node, ...props }) => <strong className="font-semibold text-white" {...props} />,
-                    
-                    // === CHANGED 2026-12-14: Intercept text nodes to render chips ===
-                    text: ({ node, children, ...props }) => {
-                      // children is the raw string from ReactMarkdown
-                      const rawText = typeof children === "string" ? children : String(children ?? "");
-                      return <>{renderTextWithCitations(rawText)}</>;
-                    },
-                    // === END CHANGED ===
-
+                    li: ({ node, children, ...props }) => <li className="text-slate-200" {...props}>{withCitations(children)}</li>,
+                    strong: ({ node, children, ...props }) => <strong className="font-semibold text-white" {...props}>{withCitations(children)}</strong>,
+                    em: ({ node, children, ...props }) => <em {...props}>{withCitations(children)}</em>,
                     a: ({ node, ...props }) => <a className="text-brand-400 hover:underline" {...props} />,
+                    blockquote: ({ node, children, ...props }) => <blockquote {...props}>{withCitations(children)}</blockquote>,
                     table: ({ node, ...props }) => (
                       <div className="w-full min-w-0 overflow-x-auto my-4 border border-slate-700/60 rounded-lg shadow-sm">
                         <table className="w-full text-[13.5px] text-left border-collapse" {...props} />
@@ -142,8 +171,8 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
                     thead: ({ node, ...props }) => <thead className="bg-slate-800/80 border-b border-slate-700/60" {...props} />,
                     tbody: ({ node, ...props }) => <tbody className="divide-y divide-slate-700/40 bg-slate-900/20" {...props} />,
                     tr: ({ node, ...props }) => <tr className="hover:bg-slate-800/40 transition-colors" {...props} />,
-                    th: ({ node, ...props }) => <th className="px-3 sm:px-4 py-2 sm:py-2.5 font-medium text-slate-200 whitespace-nowrap" {...props} />,
-                    td: ({ node, ...props }) => <td className="px-3 sm:px-4 py-2 sm:py-2.5 text-slate-300 align-top" {...props} />,
+                    th: ({ node, children, ...props }) => <th className="px-3 sm:px-4 py-2 sm:py-2.5 font-medium text-slate-200 whitespace-nowrap" {...props}>{withCitations(children)}</th>,
+                    td: ({ node, children, ...props }) => <td className="px-3 sm:px-4 py-2 sm:py-2.5 text-slate-300 align-top" {...props}>{withCitations(children)}</td>,
                   }}
                 >
                   {content}
