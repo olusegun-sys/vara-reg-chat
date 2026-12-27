@@ -20,10 +20,9 @@ function markdownToPlainText(md) {
     .trim();
 }
 
-// === CHANGED 2026-12-27: v10-compatible citation chip rendering (with cloneElement fix) ===
 const CITATION_REGEX = /(?<!\[)\[(\d+)\](?!\])/g;
 
-function renderTextWithCitations(text, sourceCount, onCitationClick) {
+function renderTextWithCitations(text, sourceCount, onCitationClick, sources) {
   if (!text || sourceCount === 0 || typeof text !== "string") return text;
 
   const parts = [];
@@ -46,7 +45,7 @@ function renderTextWithCitations(text, sourceCount, onCitationClick) {
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (onCitationClick) onCitationClick(idx);
+          if (onCitationClick) onCitationClick(idx, sources);  // === CHANGED 2026-12-27: pass sources ===
         }}
         className="inline-flex items-center justify-center min-w-[20px] h-[20px] px-1.5 mx-0.5 rounded-md text-[10px] font-semibold bg-brand-600/25 text-brand-300 hover:bg-brand-600/40 hover:text-brand-200 transition-colors align-baseline cursor-pointer border border-brand-600/30"
         title={`Jump to source ${idx + 1}`}
@@ -66,18 +65,19 @@ function renderTextWithCitations(text, sourceCount, onCitationClick) {
   return parts.length > 0 ? parts : text;
 }
 
-function renderChildrenWithCitations(children, sourceCount, onCitationClick) {
+function renderChildrenWithCitations(children, sourceCount, onCitationClick, sources) {
   if (children == null) return children;
 
   const processChild = (child) => {
     if (typeof child === "string") {
-      return renderTextWithCitations(child, sourceCount, onCitationClick);
+      return renderTextWithCitations(child, sourceCount, onCitationClick, sources);
     }
     if (isValidElement(child)) {
       const newChildren = renderChildrenWithCitations(
         child.props.children,
         sourceCount,
-        onCitationClick
+        onCitationClick,
+        sources
       );
       if (newChildren === child.props.children) return child;
       return cloneElement(child, { ...child.props }, newChildren);
@@ -87,7 +87,6 @@ function renderChildrenWithCitations(children, sourceCount, onCitationClick) {
 
   return Children.map(children, processChild);
 }
-// === END CHANGED ===
 
 
 export default function MessageBubble({ role, content, sources, isLoading, onEdit, onViewSources, onCitationClick }) {
@@ -112,7 +111,7 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
     </div>
   );
 
-  const withCitations = (children) => renderChildrenWithCitations(children, sourceCount, onCitationClick);
+  const withCitations = (children) => renderChildrenWithCitations(children, sourceCount, onCitationClick, sources);
 
   return (
     <div className={`flex flex-col ${isUser ? "items-end" : "items-start"} w-full`}>

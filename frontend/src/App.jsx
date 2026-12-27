@@ -45,9 +45,7 @@ export default function App() {
 
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSources, setActiveSources] = useState([]);
-  // === CHANGED 2026-12-14: track selected source for scroll-to-source ===
   const [selectedSourceIndex, setSelectedSourceIndex] = useState(null);
-  // === END CHANGED ===
 
   const justSentRef = useRef(false);
   const skipNextFetchRef = useRef(false);
@@ -221,13 +219,12 @@ export default function App() {
   const handleViewSources = (sources) => {
     setActiveSources(sources);
     setSourceDrawerOpen(true);
-    // === CHANGED 2026-12-14: reset selected source on manual open ===
     setSelectedSourceIndex(null);
-    // === END CHANGED ===
   };
 
-  // === CHANGED 2026-12-14: handle citation click ===
-  const handleCitationClick = (idx) => {
+  // === CHANGED 2026-12-27: receive sources, set activeSources before opening drawer ===
+  const handleCitationClick = (idx, sources) => {
+    setActiveSources(sources || []);
     setSelectedSourceIndex(idx);
     setSourceDrawerOpen(true);
   };
@@ -443,7 +440,7 @@ export default function App() {
             onEdit={handleEditMessage} 
             isLoading={isLoadingMessages} 
             onViewSources={handleViewSources}
-            onCitationClick={handleCitationClick}  // === CHANGED 2026-12-14 ===
+            onCitationClick={handleCitationClick}
           />
           <div className="w-full shrink-0">
             <ChatInput 
@@ -460,12 +457,10 @@ export default function App() {
         isOpen={sourceDrawerOpen}
         onClose={() => {
           setSourceDrawerOpen(false);
-          // === CHANGED 2026-12-14: reset selected source on close ===
           setSelectedSourceIndex(null);
-          // === END CHANGED ===
         }}
         sources={activeSources}
-        selectedSourceIndex={selectedSourceIndex}  // === CHANGED 2026-12-14 ===
+        selectedSourceIndex={selectedSourceIndex}
       />
     </div>
   );
