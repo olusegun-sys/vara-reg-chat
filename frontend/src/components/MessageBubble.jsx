@@ -1,6 +1,6 @@
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { useState } from "react";
+import { useState, cloneElement, isValidElement, Children } from "react";
 
 function markdownToPlainText(md) {
   if (!md) return "";
@@ -20,14 +20,7 @@ function markdownToPlainText(md) {
     .trim();
 }
 
-// === CHANGED 2026-12-17: v10-compatible citation chip rendering ===
-// ReactMarkdown v10 doesn't honor `components.text` — text nodes pass through
-// the default renderer. So we intercept at the container level instead:
-// walk the children array of `<p>`, `<li>`, `<strong>`, etc., find [N] tokens
-// in text children, and replace them with clickable <button> chips.
-//
-// This works on v8, v9, and v10 — no version-specific API, no rehype plugins.
-
+// === CHANGED 2026-12-27: v10-compatible citation chip rendering (with cloneElement fix) ===
 const CITATION_REGEX = /(?<!\[)\[(\d+)\](?!\])/g;
 
 function renderTextWithCitations(text, sourceCount, onCitationClick) {
@@ -36,11 +29,11 @@ function renderTextWithCitations(text, sourceCount, onCitationClick) {
   const parts = [];
   let lastIndex = 0;
   let match;
-  CITATION_REGEX.lastIndex = 0; // reset stateful regex
+  CITATION_REGEX.lastIndex = 0;
 
   while ((match = CITATION_REGEX.exec(text)) !== null) {
     const idx = parseInt(match[1], 10) - 1;
-    if (idx < 0 || idx >= sourceCount) continue; // invalid index — skip
+    if (idx < 0 || idx >= sourceCount) continue;
 
     if (match.index > lastIndex) {
       parts.push(text.slice(lastIndex, match.index));
@@ -76,29 +69,23 @@ function renderTextWithCitations(text, sourceCount, onCitationClick) {
 function renderChildrenWithCitations(children, sourceCount, onCitationClick) {
   if (children == null) return children;
 
-  const processNode = (node, key) => {
-    // String → find [N] tokens, replace with chips
-    if (typeof node === "string") {
-      return renderTextWithCitations(node, sourceCount, onCitationClick);
+  const processChild = (child) => {
+    if (typeof child === "string") {
+      return renderTextWithCitations(child, sourceCount, onCitationClick);
     }
-    // Array → recurse each child
-    if (Array.isArray(node)) {
-      return node.map((child, i) => {
-        const processed = processNode(child, i);
-        return processed === child ? child : <span key={i}>{processed}</span>;
-      });
+    if (isValidElement(child)) {
+      const newChildren = renderChildrenWithCitations(
+        child.props.children,
+        sourceCount,
+        onCitationClick
+      );
+      if (newChildren === child.props.children) return child;
+      return cloneElement(child, { ...child.props }, newChildren);
     }
-    // React element → recurse its props.children
-    if (node && typeof node === "object" && node.props && node.props.children !== undefined) {
-      const newChildren = renderChildrenWithCitations(node.props.children, sourceCount, onCitationClick);
-      if (newChildren === node.props.children) return node;
-      // Clone element with new children
-      return { ...node, props: { ...node.props, children: newChildren } };
-    }
-    return node;
+    return child;
   };
 
-  return processNode(children);
+  return Children.map(children, processChild);
 }
 // === END CHANGED ===
 
@@ -125,7 +112,6 @@ export default function MessageBubble({ role, content, sources, isLoading, onEdi
     </div>
   );
 
-  // Helper: wrap children with citation chips
   const withCitations = (children) => renderChildrenWithCitations(children, sourceCount, onCitationClick);
 
   return (
