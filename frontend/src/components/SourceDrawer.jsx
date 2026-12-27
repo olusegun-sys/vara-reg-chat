@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 
 export default function SourceDrawer({ isOpen, onClose, sources, selectedSourceIndex }) {
   const cardRefs = useRef({});
-  // === CHANGED 2026-12-14: drawer ref for transition detection ===
+  // === CHANGED 2026-12-27: drawer ref for transition detection ===
   const drawerRef = useRef(null);
   // === END CHANGED ===
 
@@ -25,38 +25,52 @@ export default function SourceDrawer({ isOpen, onClose, sources, selectedSourceI
     return () => window.removeEventListener("keydown", handleEsc);
   }, [onClose]);
 
-  // === CHANGED 2026-12-14: robust scroll-to-source (handles transition) ===
-  // The drawer slides in over 300ms. scrollIntoView fires too early if the
-  // element is still off-screen. Wait for the transition to complete, but
-  // only if the drawer is still mid-transition (measured via bounding rect).
+  // === CHANGED 2026-12-27: scroll-to-source with transition awareness ===
+  // The drawer slides in over 300ms. scrollIntoView must fire after the
+  // transition completes, or the element is still off-screen and the browser
+  // can't compute a valid scroll target. Approach: listen for transitionend
+  // on the drawer, with a 400ms timeout fallback.
+  // If the drawer is already open (bounding rect left >= 0), scroll immediately.
   useEffect(() => {
     if (!isOpen || selectedSourceIndex == null) return;
-
     const el = cardRefs.current[selectedSourceIndex];
     const drawer = drawerRef.current;
-    if (!el || !drawer) return;
+    if (!el) return;
 
     const doScroll = () => {
-      // scrollIntoView with block: "center" works because the drawer's
-      // inner container has overflow-y-auto — the browser finds it as the
-      // nearest scrollable ancestor.
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     };
 
-    // If the drawer is already fully on-screen (left edge >= 0), scroll now.
-    // Otherwise it's mid-transition — wait for it to settle.
-    const rect = drawer.getBoundingClientRect();
-    const isSettled = rect.left >= 0;
-
-    if (isSettled) {
-      // Use RAF to ensure the DOM has painted the card before scrolling
-      const raf = requestAnimationFrame(doScroll);
-      return () => cancelAnimationFrame(raf);
-    } else {
-      // Drawer is sliding in — wait 350ms (300ms transition + 50ms buffer)
-      const timer = setTimeout(doScroll, 350);
-      return () => clearTimeout(timer);
+    // Drawer already open — scroll immediately
+    if (drawer && drawer.getBoundingClientRect().left >= 0) {
+      doScroll();
+      return;
     }
+
+    // Drawer opening — wait for transition
+    let scrollDone = false;
+    const trigger = () => {
+      if (scrollDone) return;
+      scrollDone = true;
+      doScroll();
+    };
+
+    const onEnd = (e) => {
+      if (e.propertyName === "transform") {
+        drawer.removeEventListener("transitionend", onEnd);
+        trigger();
+      }
+    };
+
+    if (drawer) {
+      drawer.addEventListener("transitionend", onEnd);
+    }
+    const timer = setTimeout(trigger, 400);
+
+    return () => {
+      if (drawer) drawer.removeEventListener("transitionend", onEnd);
+      clearTimeout(timer);
+    };
   }, [isOpen, selectedSourceIndex]);
   // === END CHANGED ===
 
@@ -72,7 +86,7 @@ export default function SourceDrawer({ isOpen, onClose, sources, selectedSourceI
 
       {/* Drawer Panel */}
       <div
-        ref={drawerRef}  // === CHANGED 2026-12-14 ===
+        ref={drawerRef}
         className={`fixed inset-y-0 right-0 z-[70] w-full sm:w-[400px] bg-[#12141B] border-l border-slate-800 shadow-2xl transform transition-transform duration-300 ease-in-out flex flex-col ${
           isOpen ? "translate-x-0" : "translate-x-full"
         }`}
