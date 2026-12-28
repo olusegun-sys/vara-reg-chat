@@ -34,34 +34,21 @@ CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/meta/llama-3.1-8b-instruct
 COHERE_API_KEY = os.getenv("COHERE_API_KEY", "").strip()
 EMBEDDING_MODEL = "embed-english-v3.0"
 
-# --- Embedding cache (Supabase, from 2026-12-10) ---
+# --- Embedding cache (Supabase) ---
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 EMBEDDING_CACHE_ENABLED = os.getenv("EMBEDDING_CACHE_ENABLED", "true").lower() == "true"
 CACHE_MAX_AGE_DAYS = int(os.getenv("CACHE_MAX_AGE_DAYS", "90"))
 
-# === CHANGED 2026-12-11: answer cache ===
-# The answer cache stores the full (answer, sources) pair from a successful
-# generation. On a repeat question (same raw text, same jurisdiction, same
-# last-4-messages of history, same model, same corpus version), the cached
-# answer is returned instantly with zero LLM calls.
-#
-# CORPUS_VERSION: bump this whenever the FAISS index changes (CBUAE ingestion,
-# CBN updates, etc.). Every cached entry with a different version
-# auto-invalidates. Start at "v1".
+# --- Answer cache ---
 ANSWER_CACHE_ENABLED = os.getenv("ANSWER_CACHE_ENABLED", "true").lower() == "true"
 ANSWER_CACHE_MAX_AGE_DAYS = int(os.getenv("ANSWER_CACHE_MAX_AGE_DAYS", "90"))
-CORPUS_VERSION = os.getenv("CORPUS_VERSION", "v1").strip()
-
-# How many recent history messages to include in the cache key. 4 = the
-# last 2 user turns + last 2 assistant turns. Enough to distinguish a
-# follow-up ("how does that apply to me?") from a standalone question.
-# Too few -> wrong cached answers on context-dependent questions.
-# Too many -> cache never hits on unique conversations.
-ANSWER_CACHE_HISTORY_WINDOW = int(os.getenv("ANSWER_CACHE_HISTORY_WINDOW", "4"))
+# === CHANGED 2026-12-27: bump to v2 after CBUAE ingestion ===
+CORPUS_VERSION = os.getenv("CORPUS_VERSION", "v2").strip()
 # === END CHANGED ===
+ANSWER_CACHE_HISTORY_WINDOW = int(os.getenv("ANSWER_CACHE_HISTORY_WINDOW", "4"))
 
-# --- Request deadline + critic gating (2026-12-10) ---
+# --- Request deadline + critic gating ---
 REQUEST_DEADLINE_SECONDS = float(os.getenv("REQUEST_DEADLINE_SECONDS", "10.0"))
 CRITIC_ENABLED = os.getenv("CRITIC_ENABLED", "false").lower() == "true"
 
@@ -151,6 +138,23 @@ JURISDICTIONS = {
             {"file": "cbn_rule_book_volume_2.pdf", "title": "CBN Rule Book Volume 2", "effective_date": "2020-01-01", "source_url": "https://www.cbn.gov.ng/out/2020/fmd/cbn%20rule%20book%20volume%202.pdf", "document_type": "rulebook"},
         ],
     },
+    # === CHANGED 2026-12-27: AE-CBUAE — 9 documents, titles extracted from page 1 ===
+    "AE-CBUAE": {
+        "regulator": "Central Bank of the UAE",
+        "name": "United Arab Emirates — Central Bank (CBUAE)",
+        "documents": [
+            {"file": "CBUAE_EN_1580_VER1.pdf", "title": "Retail Payment Services and Card Schemes Regulation", "effective_date": "2021-08-01", "source_url": "https://www.centralbank.ae/en/rulebook/", "document_type": "regulation"},
+            {"file": "CBUAE_EN_1691_VER2.pdf", "title": "Standards re Capital Adequacy of Banks in the UAE (December 2022)", "effective_date": "2022-12-01", "source_url": "https://www.centralbank.ae/en/rulebook/", "document_type": "standard"},
+            {"file": "CBUAE_EN_2179_VER1.pdf", "title": "Corporate Governance Regulation for Banks", "effective_date": "2019-01-01", "source_url": "https://www.centralbank.ae/en/rulebook/", "document_type": "regulation"},
+            {"file": "CBUAE_EN_4496_VER1.pdf", "title": "Cabinet Decision No. 74 of 2020 — Terrorism Lists Regulation", "effective_date": "2020-10-27", "source_url": "https://www.centralbank.ae/en/rulebook/", "document_type": "cabinet_decision"},
+            {"file": "CBUAE_EN_5731_VER1.pdf", "title": "Payment Token Services Regulation", "effective_date": "2024-07-01", "source_url": "https://www.centralbank.ae/en/rulebook/", "document_type": "regulation"},
+            {"file": "CBUAE_EN_6471_VER1.pdf", "title": "Federal Decree by Law No. (10) of 2025 — Anti-Money Laundering, Combating the Financing of Terrorism and Proliferation Financing", "effective_date": "2025-07-01", "source_url": "https://www.centralbank.ae/en/rulebook/", "document_type": "federal_decree_law"},
+            {"file": "CBUAE_EN_6663_VER1.pdf", "title": "The United Arab Emirates' Virtual Assets Travel Rule Application", "effective_date": "2025-01-01", "source_url": "https://www.centralbank.ae/en/rulebook/", "document_type": "regulation"},
+            {"file": "CBUAE_EN_6843_VER1.pdf", "title": "Cabinet Resolution No. (134) of 2025 — Executive Regulations of Federal Decree by Law No. (10) of 2025 (AML/CFT)", "effective_date": "2025-07-01", "source_url": "https://www.centralbank.ae/en/rulebook/", "document_type": "cabinet_resolution"},
+            {"file": "CBUAE_EN_7154_VER1.pdf", "title": "Cabinet Decision No. (109) of 2023 — Regulating the Beneficial Owner Procedures", "effective_date": "2023-04-22", "source_url": "https://www.centralbank.ae/en/rulebook/", "document_type": "cabinet_decision"},
+        ],
+    },
+    # === END CHANGED ===
 }
 
 def validate_config() -> None:
