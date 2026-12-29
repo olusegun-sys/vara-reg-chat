@@ -86,6 +86,13 @@ def _contains_query_subject(chunks, raw_question, rewritten_query=None):
         target_num = article_match.group(1)
         target_section = "Article " + target_num
         target_phrase_prefix = ("article " + target_num).lower()
+        # === CHANGED 2026-12-30: reverted to strict Article-N matching ===
+        # The broad "article N in text[:200]" check (added 2026-12-29) caused
+        # Article 99 to ground strong — chunks that merely MENTION Article 99
+        # (as a cross-reference) matched the substring check. Reverted to the
+        # strict prefix check: section must exactly equal "Article N", or text
+        # must START WITH "article N". Article 13 still grounds via the keyword
+        # branch (query hint adds "high-risk" to the rewritten query).
         for c in chunks:
             if (c.get("section") or "").strip() == target_section:
                 return True
@@ -93,6 +100,7 @@ def _contains_query_subject(chunks, raw_question, rewritten_query=None):
             head = (c.get("text") or "")[:100].lower().lstrip()
             if head.startswith(target_phrase_prefix):
                 return True
+        # === END CHANGED ===
 
     for q in (raw_question, rewritten_query):
         if not q:
@@ -127,7 +135,14 @@ def _contains_query_subject(chunks, raw_question, rewritten_query=None):
 def _classify_grounding(chunks, raw_question, rewritten_query=None):
     if not chunks:
         return "weak"
-    if not _contains_query_subject(chunks, raw_question, rewritten_query):
+    contains = _contains_query_subject(chunks, raw_question, rewritten_query)
+    if not contains:
+        print(f"[grounding] ungrounded — contains_query_subject=False")
+        print(f"[grounding] raw_question: {raw_question!r}")
+        print(f"[grounding] rewritten_query: {rewritten_query!r}")
+        for i, c in enumerate(chunks[:3]):
+            text_preview = (c.get("text") or "")[:200]
+            print(f"[grounding] chunk[{i}] doc={c.get('document','?')} section={c.get('section','?')!r} text[:200]={text_preview!r}")
         return "ungrounded"
     best = _best_distance(chunks)
     if best <= LOW_CONFIDENCE_DISTANCE:
@@ -197,8 +212,6 @@ def _extract_matched_snippet(text: str, question: str, max_chars: int = 300) -> 
     `question`. Falls back to the first `max_chars` if no sentence stands out."""
     if not text:
         return ""
-    # Strip "Source URL: ...\n\n" prefix if present (web-search chunks embed the
-    # URL at the start of the text, which isn't part of the answer content).
     text = re.sub(r'^Source URL:\s*\S+\s*\n+', '', text).strip()
     if not text:
         return ""
@@ -281,7 +294,9 @@ def _search_faiss(query, jurisdiction, top_k, raw_question=None):
     if query_vec.shape[1] != index.d:
         raise ValueError(f"Embedding dimension mismatch: index={index.d}, query={query_vec.shape[1]}")
 
-    candidates = min(top_k * 5, index.ntotal)
+    # CHANGED 2026-12-28: increased from top_k*5 to top_k*20 to survive
+    # jurisdiction dilution.
+    candidates = min(top_k * 20, index.ntotal)
     distances, indices = index.search(query_vec, candidates)
 
     chunks = []
