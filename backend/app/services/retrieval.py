@@ -86,13 +86,7 @@ def _contains_query_subject(chunks, raw_question, rewritten_query=None):
         target_num = article_match.group(1)
         target_section = "Article " + target_num
         target_phrase_prefix = ("article " + target_num).lower()
-        # === CHANGED 2026-12-30: reverted to strict Article-N matching ===
-        # The broad "article N in text[:200]" check (added 2026-12-29) caused
-        # Article 99 to ground strong — chunks that merely MENTION Article 99
-        # (as a cross-reference) matched the substring check. Reverted to the
-        # strict prefix check: section must exactly equal "Article N", or text
-        # must START WITH "article N". Article 13 still grounds via the keyword
-        # branch (query hint adds "high-risk" to the rewritten query).
+        # === CHANGED 2026-12-30: strict Article-N matching (reverted from broad substring) ===
         for c in chunks:
             if (c.get("section") or "").strip() == target_section:
                 return True
@@ -208,8 +202,6 @@ def _extract_keywords(text):
 
 # === CHANGED 2026-12-14: matched-snippet extraction + Source URL prefix stripping ===
 def _extract_matched_snippet(text: str, question: str, max_chars: int = 300) -> str:
-    """Find the sentence in `text` with the most distinctive-word overlap with
-    `question`. Falls back to the first `max_chars` if no sentence stands out."""
     if not text:
         return ""
     text = re.sub(r'^Source URL:\s*\S+\s*\n+', '', text).strip()
@@ -245,7 +237,8 @@ def _extract_matched_snippet(text: str, question: str, max_chars: int = 300) -> 
 # === END CHANGED ===
 
 
-def _search_faiss(query, jurisdiction, top_k, raw_question=None):
+# === CHANGED 2026-12-30: _search_faiss accepts a deadline ===
+def _search_faiss(query, jurisdiction, top_k, raw_question=None, deadline=None):
     index, metadata = _load_index_and_metadata()
 
     query_vec = None
@@ -255,17 +248,24 @@ def _search_faiss(query, jurisdiction, top_k, raw_question=None):
             query_vec = np.array(cached, dtype="float32").reshape(1, -1)
 
     if query_vec is None:
-        deadline = time.time() + config.REQUEST_DEADLINE_SECONDS
+        # Use the caller's deadline (not a fresh now + 10). If None, fall back
+        # to a fresh deadline — preserves backward compatibility for any caller
+        # that doesn't pass one.
+        if deadline is None:
+            deadline = time.time() + config.REQUEST_DEADLINE_SECONDS
+
         max_retries = 3
         backoff_schedule = [3, 6, 12]
         response = None
         for attempt in range(max_retries + 1):
             try:
+                # Bound the Cohere call timeout by the remaining budget.
+                remaining = max(1.0, deadline - time.time())
                 response = co.embed(
                     texts=[query],
                     model="embed-english-v3.0",
                     input_type="search_query",
-                    request_options={"timeout_in_seconds": min(10.0, config.REQUEST_DEADLINE_SECONDS)}
+                    request_options={"timeout_in_seconds": min(10.0, remaining)}
                 )
                 break
             except Exception as e:
@@ -318,6 +318,7 @@ def _search_faiss(query, jurisdiction, top_k, raw_question=None):
             break
 
     return chunks
+# === END CHANGED ===
 
 
 def _search_bm25(query, jurisdiction, top_k):
@@ -401,7 +402,8 @@ def _fetch_named_rulebook_chunks(raw_question, jurisdiction, top_k):
     return chunks
 
 
-def retrieve_chunks(question, jurisdiction, top_k=None, raw_question=None):
+# === CHANGED 2026-12-30: retrieve_chunks accepts a deadline ===
+def retrieve_chunks(question, jurisdiction, top_k=None, raw_question=None, deadline=None):
     top_k = top_k or config.TOP_K_RESULTS
     index, _ = _load_index_and_metadata()
     if index.ntotal == 0:
@@ -410,7 +412,7 @@ def retrieve_chunks(question, jurisdiction, top_k=None, raw_question=None):
     if raw_question is None:
         raw_question = question
 
-    faiss_chunks = _search_faiss(question, jurisdiction, top_k, raw_question=raw_question)
+    faiss_chunks = _search_faiss(question, jurisdiction, top_k, raw_question=raw_question, deadline=deadline)
     bm25_chunks = _search_bm25(question, jurisdiction, top_k)
 
     if faiss_chunks or bm25_chunks:
@@ -426,7 +428,7 @@ def retrieve_chunks(question, jurisdiction, top_k=None, raw_question=None):
             print(f"[retrieval] Low FAISS confidence (dist: {best_dist:.2f}). Attempting broader keyword search...")
             broader_query = _extract_keywords(question)
             if broader_query:
-                broader_faiss = _search_faiss(broader_query, jurisdiction, top_k, raw_question=raw_question)
+                broader_faiss = _search_faiss(broader_query, jurisdiction, top_k, raw_question=raw_question, deadline=deadline)
                 broader_bm25 = _search_bm25(broader_query, jurisdiction, top_k)
                 if broader_faiss and _best_distance(broader_faiss) < best_dist:
                     print(f"[retrieval] Broader search improved confidence (new dist: {_best_distance(broader_faiss):.2f}). Using broader results.")
@@ -456,6 +458,7 @@ def retrieve_chunks(question, jurisdiction, top_k=None, raw_question=None):
         c["matched_snippet"] = _extract_matched_snippet(c.get("text", ""), raw_question)
 
     return _attach_grounding(chunks, raw_question, rewritten_query=question)
+# === END CHANGED ===
 
 
 def get_chunk_count():

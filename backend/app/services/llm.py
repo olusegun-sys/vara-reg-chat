@@ -37,9 +37,6 @@ def _is_transient_error(exc: Exception) -> bool:
 
 # === CHANGED 2026-12-14: defensive Source URL prefix strip ===
 def _clean_snippet(raw: str) -> str:
-    """Strip 'Source URL: ...\n\n' prefix from a snippet. Idempotent — safe to
-    call on already-cleaned snippets. Falls back to raw[:250] if stripping
-    would leave nothing."""
     if not raw:
         return ""
     cleaned = re.sub(r'^Source URL:\s*\S+\s*\n+', '', raw, count=1, flags=re.MULTILINE).strip()
@@ -246,7 +243,8 @@ def _get_gemini_client():
     return genai.Client(api_key=config.GEMINI_API_KEY)
 
 
-def rewrite_query(question: str, jurisdiction: str = "AE-Dubai") -> str:
+# === CHANGED 2026-12-30: rewrite_query accepts a deadline ===
+def rewrite_query(question: str, jurisdiction: str = "AE-Dubai", deadline: float = None) -> str:
     if re.search(r"\bArticle\s+\d+", question, re.IGNORECASE):
         return _apply_query_hints(question, question)
 
@@ -254,12 +252,23 @@ def rewrite_query(question: str, jurisdiction: str = "AE-Dubai") -> str:
     if word_count < 8 or word_count > 40:
         return _apply_query_hints(question, question)
 
+    # If we're already past the deadline (or < 2s left), skip the rewriter.
+    # The rewriter costs 1-2s — if the budget can't afford it, fall back to the
+    # raw question (with query hints). This prevents the rewriter from eating
+    # the budget that generate_answer needs.
+    if deadline is not None and time.time() >= deadline - 2.0:
+        print(f"[query_rewrite] Deadline too close ({deadline - time.time():.1f}s left) — skipping rewriter.")
+        return _apply_query_hints(question, question)
+
     client = _get_client()
     try:
+        # Bound the rewriter's timeout by the remaining budget (max 5s, min 1s).
+        rewrite_timeout = min(5.0, max(1.0, (deadline - time.time()))) if deadline else 10.0
         response = client.chat.completions.create(
             model="openai/gpt-oss-20b",
             temperature=0.0,
             max_tokens=500,
+            timeout=rewrite_timeout,
             messages=[
                 {"role": "system", "content": REWRITER_PROMPT},
                 {"role": "user", "content": f"jurisdiction: {jurisdiction}\n\n{question}"}
@@ -275,6 +284,7 @@ def rewrite_query(question: str, jurisdiction: str = "AE-Dubai") -> str:
     except Exception as e:
         print(f"[query_rewrite] Failed: {e}")
         return _apply_query_hints(question, question)
+# === END CHANGED ===
 
 
 def critic_check(question: str, chunks: List[Dict[str, Any]], draft_answer: str) -> bool:

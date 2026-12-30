@@ -120,8 +120,6 @@ def _apply_web_fallback(question: str) -> tuple:
     general = [c for c in relevant_chunks if c.get("authority_tier") == "general"]
     ranked = primary + press + general
 
-    # web_search chunks don't have matched_snippet. Compute it here so the
-    # source drawer shows the fact-containing sentence, not the "Source URL:" head.
     from app.services.retrieval import _extract_matched_snippet
     for c in ranked:
         if not c.get("matched_snippet"):
@@ -181,11 +179,15 @@ def chat(req: ChatRequest):
 
     deadline = time.time() + config.REQUEST_DEADLINE_SECONDS
 
-    search_query = llm.rewrite_query(req.question, req.jurisdiction)
+    # === CHANGED 2026-12-30: thread deadline through rewrite + retrieval ===
+    search_query = llm.rewrite_query(req.question, req.jurisdiction, deadline=deadline)
     if not search_query.strip():
         search_query = req.question
 
-    chunks = retrieval.retrieve_chunks(search_query, req.jurisdiction, raw_question=req.question)
+    chunks = retrieval.retrieve_chunks(
+        search_query, req.jurisdiction, raw_question=req.question, deadline=deadline
+    )
+    # === END CHANGED ===
 
     should_fallback, reason = _needs_web_fallback(req.question, chunks, req.jurisdiction)
     active_jurisdiction = req.jurisdiction
@@ -248,11 +250,17 @@ def chat_stream(req: ChatRequest):
     if req.jurisdiction not in config.JURISDICTIONS:
         raise HTTPException(status_code=400, detail=f"Unknown jurisdiction: {req.jurisdiction}")
 
-    search_query = llm.rewrite_query(req.question, req.jurisdiction)
+    deadline = time.time() + config.REQUEST_DEADLINE_SECONDS
+
+    # === CHANGED 2026-12-30: thread deadline through rewrite + retrieval ===
+    search_query = llm.rewrite_query(req.question, req.jurisdiction, deadline=deadline)
     if not search_query.strip():
         search_query = req.question
 
-    chunks = retrieval.retrieve_chunks(search_query, req.jurisdiction, raw_question=req.question)
+    chunks = retrieval.retrieve_chunks(
+        search_query, req.jurisdiction, raw_question=req.question, deadline=deadline
+    )
+    # === END CHANGED ===
 
     should_fallback, reason = _needs_web_fallback(req.question, chunks, req.jurisdiction)
     active_jurisdiction = req.jurisdiction
@@ -306,10 +314,14 @@ def title(req: TitleRequest):
 @router.get("/debug-search")
 def debug_search(q: str, jurisdiction: str = "AE-Dubai"):
     try:
-        search_query = llm.rewrite_query(q, jurisdiction)
+        deadline = time.time() + config.REQUEST_DEADLINE_SECONDS
+
+        search_query = llm.rewrite_query(q, jurisdiction, deadline=deadline)
         if not search_query.strip():
             search_query = q
-        chunks = retrieval.retrieve_chunks(search_query, jurisdiction, raw_question=q)
+        chunks = retrieval.retrieve_chunks(
+            search_query, jurisdiction, raw_question=q, deadline=deadline
+        )
         should_fallback, reason = _needs_web_fallback(q, chunks, jurisdiction)
         internal_chunks = chunks
         if should_fallback:
